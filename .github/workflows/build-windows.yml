@@ -18,10 +18,12 @@ jobs:
           cache: npm
 
       - name: Install dependencies
-        run: npm install
+        run: |
+          npm install
+          npm install --no-save electron@28.3.3 @electron/rebuild@3.7.2 electron-builder
 
       - name: Rebuild native Electron modules
-        run: npx electron-rebuild -f -w better-sqlite3
+        run: npx electron-rebuild -f -w better-sqlite3 -v 28.3.3
 
       - name: Build Windows installer
         run: npx electron-builder --win nsis --x64 --publish never
