@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+  <head>
+  <script>
+    // Require login once per fresh Electron app launch.
+    // sessionStorage disappears when the app window is closed,
+    // while localStorage contains the persistent JWT login token.
+    if (!sessionStorage.getItem('bingoAuthCheckedThisLaunch')) {
+      localStorage.removeItem('token');
+      sessionStorage.setItem('bingoAuthCheckedThisLaunch', '1');
+    }
+  </script>
+
+    <meta charset="UTF-8" />
+    <meta http-equiv="Content-Security-Policy" content="script-src 'self' 'unsafe-inline';" />
+    <link rel="icon" type="image/svg+xml" href="./vite.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Bingo Offline</title>
+    <script type="module" crossorigin src="./assets/index-d3a2937d.js"></script>
+    <link rel="stylesheet" href="./assets/index-33a5249f.css">
+  </head>
+  <body>
+    <div id="root"></div>
+    
+    <script defer src="./local-room-renderer.js"></script>
+  </body>
+</html>

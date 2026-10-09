@@ -1,0 +1,22 @@
+
+# Dependencies
+node_modules/
+# Owner-only security material
+*private*.pem
+license-private.pem
+
+node_modules/
+.DS_Store
+.env
+.env.*
+*.log
+performance-backups/
+security-backups/
+local-room-backups/
+Bingo-Offline-Perf-Traces/
+__pycache__/
+*.pyc
+*private*.pem
+license-private.pem
+voucher-private.pem
+private-key.pem

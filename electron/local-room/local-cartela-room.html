@@ -1,0 +1,1259 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Bingo Offline - Local Cartela Room</title>
+
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+
+    html,
+    body {
+      width: 100%;
+      height: 100%;
+      margin: 0;
+      overflow: hidden;
+    }
+
+    body {
+      padding: 12px;
+      color: #1f2937;
+      background:
+        linear-gradient(
+          135deg,
+          #eef2ff 0%,
+          #f8fafc 58%,
+          #eef8f4 100%
+        );
+      font-family:
+        "Poppins",
+        system-ui,
+        -apple-system,
+        BlinkMacSystemFont,
+        "Segoe UI",
+        sans-serif;
+    }
+
+    button,
+    select,
+    input {
+      font: inherit;
+    }
+
+    button {
+      cursor: pointer;
+    }
+
+    .hidden {
+      display: none !important;
+    }
+
+    .room-shell {
+      width: min(100%, 1480px);
+      height: 100%;
+      margin: 0 auto;
+      display: grid;
+      grid-template-rows:
+        auto
+        auto
+        auto
+        auto
+        minmax(0, 1fr);
+      gap: 10px;
+      min-height: 0;
+    }
+
+    .surface {
+      background: rgba(255, 255, 255, 0.98);
+      border: 1px solid #dbe7ff;
+      border-radius: 16px;
+      box-shadow: 0 8px 24px rgba(31, 41, 55, 0.07);
+    }
+
+    /* Header */
+    .room-header {
+      min-height: 58px;
+      padding: 9px 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .header-left {
+      min-width: 0;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .back-button {
+      flex: 0 0 auto;
+      border: 0;
+      border-radius: 10px;
+      padding: 9px 12px;
+      font-weight: 700;
+      color: #374151;
+      background: #f3f4f6;
+    }
+
+    .back-button:hover {
+      background: #e5e7eb;
+    }
+
+    .room-logo {
+      width: 28px;
+      height: 28px;
+      object-fit: contain;
+      border-radius: 6px;
+      flex: 0 0 auto;
+    }
+
+    .header-copy {
+      min-width: 0;
+    }
+
+    .title-row {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .room-title {
+      margin: 0;
+      color: #4338ca;
+      font-size: clamp(18px, 2vw, 25px);
+      line-height: 1.05;
+      font-weight: 800;
+      white-space: nowrap;
+    }
+
+    .room-subtitle {
+      margin: 3px 0 0;
+      color: #6b7280;
+      font-size: 12px;
+      line-height: 1.25;
+    }
+
+    .status-badge {
+      display: inline-flex;
+      align-items: center;
+      min-height: 24px;
+      padding: 3px 10px;
+      border-radius: 999px;
+      background: #f3f4f6;
+      color: #4b5563;
+      font-size: 11px;
+      font-weight: 800;
+    }
+
+    .status-badge.running {
+      background: #dcfce7;
+      color: #15803d;
+    }
+
+    .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex: 0 0 auto;
+    }
+
+    .primary-button,
+    .danger-button,
+    .dark-button,
+    .soft-button {
+      min-height: 38px;
+      border: 0;
+      border-radius: 10px;
+      padding: 8px 14px;
+      font-weight: 800;
+      line-height: 1;
+      white-space: nowrap;
+    }
+
+    .primary-button {
+      color: #fff;
+      background: #4f46e5;
+    }
+
+    .primary-button:hover {
+      background: #4338ca;
+    }
+
+    .danger-button {
+      color: #b91c1c;
+      background: #fee2e2;
+    }
+
+    .danger-button:hover {
+      background: #fecaca;
+    }
+
+    .dark-button {
+      color: #fff;
+      background: #111827;
+    }
+
+    .dark-button:hover {
+      background: #000;
+    }
+
+    .soft-button {
+      color: #374151;
+      background: #e5e7eb;
+    }
+
+    .soft-button:hover {
+      background: #d1d5db;
+    }
+
+    /* Setup strip */
+    .setup-panel {
+      padding: 10px 12px;
+    }
+
+    .setup-grid {
+      display: grid;
+      grid-template-columns:
+        minmax(240px, 1.2fr)
+        minmax(210px, 1fr)
+        minmax(240px, 1fr);
+      gap: 10px;
+      align-items: end;
+    }
+
+    .field-label {
+      display: block;
+      margin: 0 0 5px;
+      color: #374151;
+      font-size: 12px;
+      font-weight: 800;
+    }
+
+    .mode-select {
+      width: 100%;
+      height: 42px;
+      padding: 0 12px;
+      border: 1px solid #d1d5db;
+      border-radius: 10px;
+      color: #111827;
+      background: #fff;
+      outline: none;
+    }
+
+    .compact-box {
+      height: 42px;
+      min-width: 0;
+      padding: 6px 11px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      border: 1px solid #e0e7ff;
+      border-radius: 10px;
+      background: #eef2ff;
+    }
+
+    .cartela-copy {
+      min-width: 0;
+    }
+
+    .cartela-label {
+      overflow: hidden;
+      color: #3730a3;
+      font-size: 13px;
+      font-weight: 800;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .cartela-count {
+      margin-top: 1px;
+      color: #6366f1;
+      font-size: 11px;
+      white-space: nowrap;
+    }
+
+    .round-state {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+      min-height: 42px;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      min-height: 34px;
+      padding: 6px 11px;
+      border-radius: 9px;
+      font-size: 12px;
+      font-weight: 800;
+    }
+
+    .round-pill {
+      color: #4338ca;
+      background: #eef2ff;
+    }
+
+    .selection-open {
+      color: #15803d;
+      background: #ecfdf5;
+    }
+
+    .selection-locked {
+      color: #b45309;
+      background: #fffbeb;
+    }
+
+    /* Private network */
+    .private-network-panel {
+      min-height: 48px;
+      padding: 7px 10px;
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr) auto;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .private-network-heading {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      white-space: nowrap;
+    }
+
+    .private-network-title {
+      font-size: 12px;
+      font-weight: 800;
+      color: #374151;
+    }
+
+    .network-badge {
+      min-width: 62px;
+      padding: 4px 8px;
+      border-radius: 999px;
+      text-align: center;
+      font-size: 10px;
+      font-weight: 800;
+      color: #6b7280;
+      background: #f3f4f6;
+    }
+
+    .network-badge.on {
+      color: #15803d;
+      background: #dcfce7;
+    }
+
+    .network-badge.error {
+      color: #b45309;
+      background: #fef3c7;
+    }
+
+    .private-network-details {
+      min-width: 0;
+      overflow: hidden;
+      font-size: 11px;
+      color: #6b7280;
+      white-space: nowrap;
+      text-overflow: ellipsis;
+    }
+
+    .private-network-details strong {
+      color: #374151;
+    }
+
+    .private-network-actions {
+      display: flex;
+      gap: 6px;
+      justify-content: flex-end;
+    }
+
+    .network-action {
+      min-height: 32px;
+      border: 0;
+      border-radius: 8px;
+      padding: 6px 10px;
+      font-size: 10px;
+      font-weight: 800;
+      white-space: nowrap;
+    }
+
+    .network-start {
+      color: #fff;
+      background: #0f766e;
+    }
+
+    .network-start:hover {
+      background: #115e59;
+    }
+
+    .network-stop {
+      color: #b91c1c;
+      background: #fee2e2;
+    }
+
+    .network-settings {
+      color: #374151;
+      background: #e5e7eb;
+    }
+
+    /* Connection panel */
+    .connection-panel {
+      padding: 10px 12px;
+    }
+
+    .network-address-row {
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr);
+      gap: 8px;
+      align-items: center;
+      margin-bottom: 7px;
+    }
+
+    .network-address-label {
+      color: #6b7280;
+      font-size: 10px;
+      font-weight: 800;
+      white-space: nowrap;
+    }
+
+    .network-address-select {
+      width: 100%;
+      min-width: 0;
+      height: 32px;
+      padding: 0 9px;
+      border: 1px solid #d1d5db;
+      border-radius: 8px;
+      color: #374151;
+      background: #fff;
+      font-size: 11px;
+    }
+
+    .address-row {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto auto auto;
+      gap: 8px;
+      align-items: center;
+    }
+
+    .address-input {
+      width: 100%;
+      height: 38px;
+      min-width: 0;
+      padding: 0 10px;
+      border: 1px solid #d1d5db;
+      border-radius: 9px;
+      color: #111827;
+      background: #fff;
+      font-family:
+        ui-monospace,
+        SFMono-Regular,
+        Menlo,
+        Monaco,
+        Consolas,
+        monospace;
+      font-size: 11px;
+    }
+
+    .metrics {
+      margin-top: 8px;
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 8px;
+    }
+
+    .metric {
+      min-height: 48px;
+      padding: 6px 10px;
+      border: 1px solid #e5e7eb;
+      border-radius: 10px;
+      background: #f8fafc;
+    }
+
+    .metric-label {
+      color: #6b7280;
+      font-size: 10px;
+      font-weight: 800;
+    }
+
+    .metric-value {
+      margin-top: 1px;
+      color: #111827;
+      font-size: 16px;
+      line-height: 1.1;
+      font-weight: 800;
+    }
+
+    .network-warning {
+      margin: 8px 0 0;
+      padding: 7px 10px;
+      border-radius: 9px;
+      color: #a16207;
+      background: #fffbeb;
+      font-size: 11px;
+      font-weight: 600;
+    }
+
+    /* Players */
+    .devices-panel {
+      min-height: 0;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    .devices-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 7px;
+      flex: 0 0 auto;
+    }
+
+    .devices-title {
+      margin: 0;
+      color: #1f2937;
+      font-size: 16px;
+      font-weight: 800;
+    }
+
+    .devices-note {
+      color: #6b7280;
+      font-size: 11px;
+      text-align: right;
+    }
+
+    .devices-list {
+      min-height: 0;
+      display: grid;
+      grid-template-columns: repeat(
+        auto-fit,
+        minmax(250px, 1fr)
+      );
+      align-content: start;
+      gap: 7px;
+      overflow: auto;
+      overscroll-behavior: contain;
+      scrollbar-width: thin;
+    }
+
+    .device-row {
+      min-width: 0;
+      padding: 8px 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      border: 1px solid #e5e7eb;
+      border-radius: 10px;
+      background: #f8fafc;
+    }
+
+    .device-info {
+      min-width: 0;
+    }
+
+    .device-name {
+      overflow: hidden;
+      color: #1f2937;
+      font-size: 13px;
+      font-weight: 800;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .device-meta {
+      margin-top: 1px;
+      color: #6b7280;
+      font-size: 11px;
+    }
+
+    .device-actions {
+      display: flex;
+      gap: 6px;
+      flex: 0 0 auto;
+    }
+
+    .device-action {
+      border: 0;
+      border-radius: 8px;
+      padding: 7px 10px;
+      font-size: 11px;
+      font-weight: 800;
+    }
+
+    .device-allow {
+      color: #fff;
+      background: #16a34a;
+    }
+
+    .device-allow:hover {
+      background: #15803d;
+    }
+
+    .device-deny {
+      color: #b91c1c;
+      background: #fee2e2;
+    }
+
+    .device-deny:hover {
+      background: #fecaca;
+    }
+
+    .device-empty {
+      padding: 10px;
+      border: 1px solid #e5e7eb;
+      border-radius: 10px;
+      color: #6b7280;
+      background: #f9fafb;
+      font-size: 12px;
+    }
+
+    /* Medium width */
+    @media (max-width: 900px) {
+      .setup-grid {
+        grid-template-columns: 1fr 1fr;
+      }
+
+      .setup-grid > :last-child {
+        grid-column: 1 / -1;
+      }
+
+      .room-subtitle {
+        display: none;
+      }
+
+      .address-row {
+        grid-template-columns: minmax(0, 1fr) repeat(3, auto);
+      }
+
+      .room-header {
+        min-height: 52px;
+      }
+    }
+
+    /* Compact-height desktop mode */
+    @media (max-height: 720px) {
+      body {
+        padding: 8px;
+      }
+
+      .room-shell {
+        gap: 7px;
+      }
+
+      .room-header,
+      .setup-panel,
+      .connection-panel,
+      .devices-panel {
+        padding-top: 7px;
+        padding-bottom: 7px;
+      }
+
+      .room-subtitle {
+        display: none;
+      }
+
+      .metrics {
+        margin-top: 6px;
+      }
+
+      .metric {
+        min-height: 42px;
+        padding: 5px 8px;
+      }
+
+      .device-row {
+        padding: 6px 8px;
+      }
+    }
+
+    /* Offline join QR */
+    .qr-overlay {
+      position: fixed;
+      inset: 0;
+      z-index: 1000;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 18px;
+      background: rgba(15, 23, 42, 0.68);
+    }
+
+    .qr-dialog {
+      width: min(92vw, 430px);
+      max-height: min(92vh, 620px);
+      overflow: auto;
+      padding: 18px;
+      border-radius: 18px;
+      background: #fff;
+      border: 1px solid #dbe7ff;
+      box-shadow: 0 24px 70px rgba(15, 23, 42, 0.32);
+    }
+
+    .qr-dialog-header {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 12px;
+    }
+
+    .qr-dialog-title {
+      margin: 0;
+      color: #312e81;
+      font-size: 20px;
+      font-weight: 800;
+    }
+
+    .qr-dialog-subtitle {
+      margin: 4px 0 0;
+      color: #6b7280;
+      font-size: 12px;
+      line-height: 1.4;
+    }
+
+    .qr-close {
+      width: 36px;
+      height: 36px;
+      flex: 0 0 auto;
+      border: 0;
+      border-radius: 10px;
+      color: #374151;
+      background: #f3f4f6;
+      font-size: 20px;
+      font-weight: 700;
+      line-height: 1;
+    }
+
+    .qr-code-shell {
+      width: min(70vw, 280px);
+      aspect-ratio: 1;
+      margin: 8px auto 12px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 10px;
+      border: 1px solid #e5e7eb;
+      border-radius: 16px;
+      background: #fff;
+    }
+
+    #mobileRoomQrCode {
+      width: 100%;
+      height: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    #mobileRoomQrCode img,
+    #mobileRoomQrCode canvas {
+      max-width: 100% !important;
+      max-height: 100% !important;
+      width: 100% !important;
+      height: auto !important;
+      image-rendering: pixelated;
+    }
+
+    .qr-meta {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      margin-top: 10px;
+    }
+
+    .qr-meta-card {
+      min-width: 0;
+      padding: 9px 10px;
+      border-radius: 10px;
+      background: #f8fafc;
+      border: 1px solid #e5e7eb;
+    }
+
+    .qr-meta-label {
+      color: #6b7280;
+      font-size: 10px;
+      font-weight: 800;
+    }
+
+    .qr-meta-value {
+      margin-top: 2px;
+      overflow: hidden;
+      color: #111827;
+      font-size: 13px;
+      font-weight: 800;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .qr-address {
+      margin-top: 10px;
+      padding: 9px 10px;
+      border-radius: 10px;
+      color: #374151;
+      background: #f3f4f6;
+      font-family:
+        ui-monospace,
+        SFMono-Regular,
+        Menlo,
+        Monaco,
+        Consolas,
+        monospace;
+      font-size: 10px;
+      line-height: 1.35;
+      overflow-wrap: anywhere;
+    }
+
+    .qr-hint {
+      margin: 10px 0 0;
+      color: #4b5563;
+      font-size: 11px;
+      line-height: 1.45;
+      text-align: center;
+    }
+
+    .qr-error {
+      width: 100%;
+      padding: 14px;
+      border-radius: 10px;
+      color: #b91c1c;
+      background: #fef2f2;
+      font-size: 12px;
+      font-weight: 700;
+      text-align: center;
+    }
+
+    /* Very narrow app window */
+    @media (max-width: 620px) {
+      body {
+        padding: 6px;
+      }
+
+      .room-shell {
+        gap: 6px;
+      }
+
+      .room-logo {
+        width: 24px;
+        height: 24px;
+      }
+
+      .back-label {
+        display: none;
+      }
+
+      .back-button {
+        width: 38px;
+        height: 38px;
+        padding: 0;
+      }
+
+      .header-left {
+        gap: 7px;
+      }
+
+      .room-title {
+        font-size: 18px;
+      }
+
+      .setup-grid {
+        grid-template-columns: 1fr;
+        gap: 7px;
+      }
+
+      .address-row {
+        grid-template-columns: minmax(0, 1fr) auto;
+      }
+
+      .metrics {
+        gap: 5px;
+      }
+
+      .metric {
+        padding: 5px 7px;
+      }
+
+      .devices-header {
+        align-items: flex-start;
+      }
+
+      .devices-note {
+        max-width: 48%;
+        font-size: 9px;
+      }
+
+      .devices-list {
+        grid-template-columns: 1fr;
+      }
+
+      .private-network-panel {
+        grid-template-columns: 1fr auto;
+      }
+
+      .private-network-details {
+        grid-column: 1 / -1;
+        order: 3;
+      }
+    }
+  </style>
+
+    <!-- Global HomeMade Bingo appearance theme -->
+    <script>try{if(localStorage.getItem('homemadeBingoTheme')==='dark')document.documentElement.classList.add('dark-mode')}catch(e){}</script>
+    <script src="theme.js" defer></script>
+
+    <!-- HomeMade Bingo Appearance Library v15 -->
+
+<!-- /HomeMade Bingo Appearance Library v15 -->
+    <!-- HomeMade Bingo Localization v2 -->
+    <script src="localization/localization-bootstrap.js"></script>
+    <link rel="stylesheet" href="localization/localization.css">
+    <script src="localization/localization.js" defer></script>
+    <!-- /HomeMade Bingo Localization v2 -->
+
+    <!-- HomeMade Bingo Appearance Library v27 -->
+    <script src="appearance/appearance-bootstrap.js"></script>
+    <link rel="stylesheet" href="appearance/appearance-library.css">
+    <script src="appearance/appearance-library.js" defer></script>
+    <!-- /HomeMade Bingo Appearance Library v27 -->
+</head>
+
+<body>
+  <main class="room-shell">
+    <header class="surface room-header">
+      <div class="header-left">
+        <button
+          id="mobileRoomBackBtn"
+          type="button"
+          class="back-button"
+          title="Back to Game Setup"
+        >
+          <span aria-hidden="true">←</span>
+          <span class="back-label">Back</span>
+        </button>
+<div class="header-copy">
+          <div class="title-row">
+            <h1 class="room-title">Local Cartela Room</h1>
+
+            <span
+              id="mobileRoomStatusBadge"
+              class="status-badge"
+            >
+              OFF
+            </span>
+          </div>
+
+          <p class="room-subtitle">
+            Local phone cartela selection. No internet or cloud.
+          </p>
+        </div>
+      </div>
+
+      <div class="header-actions">
+        <button
+          id="mobileRoomStartBtn"
+          class="primary-button"
+        >
+          Start Room
+        </button>
+
+        <button
+          id="mobileRoomStopBtn"
+          class="danger-button hidden"
+        >
+          Stop Room
+        </button>
+      </div>
+    </header>
+
+    <section class="surface setup-panel">
+      <div class="setup-grid">
+        <div>
+          <label
+            for="mobileRoomMode"
+            class="field-label"
+          >
+            Access Mode
+          </label>
+
+          <select
+            id="mobileRoomMode"
+            class="mode-select"
+          >
+            <option value="approval">
+              Approved Players Only
+            </option>
+            <option value="open">
+              Open Local Access
+            </option>
+          </select>
+        </div>
+
+        <div>
+          <div class="field-label">Current Cartela</div>
+
+          <div class="compact-box">
+            <div class="cartela-copy">
+              <div
+                id="mobileRoomCartelaLabel"
+                class="cartela-label"
+              >
+                Cartela
+              </div>
+
+              <div
+                id="mobileRoomCartelaCount"
+                class="cartela-count"
+              >
+                0 available
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div>
+          <div class="field-label">Game / Selection</div>
+
+          <div class="round-state">
+            <span
+              id="mobileRoomRound"
+              class="pill round-pill"
+            >
+              Game 1
+            </span>
+
+            <span
+              id="mobileRoomSelectionState"
+              class="pill selection-open"
+            >
+              Selection Open
+            </span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section
+      id="privateNetworkPanel"
+      class="surface private-network-panel"
+    >
+      <div class="private-network-heading">
+        <span class="private-network-title">Private Network</span>
+        <span id="privateNetworkBadge" class="network-badge">CHECKING</span>
+      </div>
+
+      <div id="privateNetworkDetails" class="private-network-details">
+        Checking local private-network support…
+      </div>
+
+      <div class="private-network-actions">
+        <button
+          id="privateNetworkStartBtn"
+          class="network-action network-start"
+          type="button"
+        >
+          Start
+        </button>
+
+        <button
+          id="privateNetworkStopBtn"
+          class="network-action network-stop hidden"
+          type="button"
+        >
+          Stop
+        </button>
+
+        <button
+          id="privateNetworkSettingsBtn"
+          class="network-action network-settings"
+          type="button"
+        >
+          Windows Settings
+        </button>
+      </div>
+    </section>
+
+    <section
+      id="mobileRoomConnectionBox"
+      class="surface connection-panel hidden"
+    >
+      <label
+        for="mobileRoomUrl"
+        class="field-label"
+      >
+        Player Address
+      </label>
+
+      <div
+        id="mobileRoomNetworkAddressRow"
+        class="network-address-row hidden"
+      >
+        <span class="network-address-label">
+          Network Address
+        </span>
+
+        <select
+          id="mobileRoomNetworkAddress"
+          class="network-address-select"
+          title="Choose the computer address phones should use"
+        ></select>
+      </div>
+
+      <div class="address-row">
+        <input
+          id="mobileRoomUrl"
+          class="address-input"
+          readonly
+        >
+
+        <button
+          id="mobileRoomCopyBtn"
+          class="dark-button"
+        >
+          Copy
+        </button>
+
+        <button
+          id="mobileRoomQrBtn"
+          class="primary-button"
+          type="button"
+          title="Show join QR code"
+        >
+          QR
+        </button>
+
+        <button
+          id="mobileRoomRefreshBtn"
+          class="soft-button"
+        >
+          Refresh
+        </button>
+      </div>
+
+      <div class="metrics">
+        <div class="metric">
+          <div class="metric-label">ROOM</div>
+          <div
+            id="mobileRoomCode"
+            class="metric-value"
+          >
+            —
+          </div>
+        </div>
+
+        <div class="metric">
+          <div class="metric-label">CONNECTED</div>
+          <div
+            id="mobileRoomConnected"
+            class="metric-value"
+          >
+            0
+          </div>
+        </div>
+
+        <div class="metric">
+          <div class="metric-label">APPROVED</div>
+          <div
+            id="mobileRoomApproved"
+            class="metric-value"
+          >
+            0
+          </div>
+        </div>
+      </div>
+
+      <p
+        id="mobileRoomNetworkWarning"
+        class="network-warning hidden"
+      >
+        The player address is local-only. Start/refresh the private network, or choose another Network Address above.
+      </p>
+    </section>
+
+    <section
+      id="mobileRoomDevicesBox"
+      class="surface devices-panel hidden"
+    >
+      <div class="devices-header">
+        <h2 class="devices-title">Player Devices</h2>
+
+        <span id="mobileRoomDevicesNote" class="devices-note">
+          Players and selected cartelas
+        </span>
+      </div>
+
+      <div
+        id="mobileRoomDevices"
+        class="devices-list"
+      ></div>
+    </section>
+  </main>
+
+  <div
+    id="mobileRoomQrModal"
+    class="qr-overlay hidden"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="mobileRoomQrTitle"
+  >
+    <div class="qr-dialog">
+      <div class="qr-dialog-header">
+        <div>
+          <h2 id="mobileRoomQrTitle" class="qr-dialog-title">
+            Scan to Join
+          </h2>
+
+          <p class="qr-dialog-subtitle">
+            Connect the phone to this Bingo computer's private local network,
+            then scan this code.
+          </p>
+        </div>
+
+        <button
+          id="mobileRoomQrCloseBtn"
+          class="qr-close"
+          type="button"
+          aria-label="Close QR code"
+        >
+          ×
+        </button>
+      </div>
+
+      <div class="qr-code-shell">
+        <div id="mobileRoomQrCode"></div>
+      </div>
+
+      <div class="qr-meta">
+        <div class="qr-meta-card">
+          <div class="qr-meta-label">ROOM</div>
+          <div id="mobileRoomQrRoom" class="qr-meta-value">—</div>
+        </div>
+
+        <div class="qr-meta-card">
+          <div class="qr-meta-label">CARTELA</div>
+          <div id="mobileRoomQrCartela" class="qr-meta-value">—</div>
+        </div>
+      </div>
+
+      <div id="mobileRoomQrAddress" class="qr-address"></div>
+
+      <p class="qr-hint">
+        The QR is generated completely offline inside Bingo Offline.
+        It contains only the current local player address and room session token.
+      </p>
+    </div>
+  </div>
+
+  <script src="qrcode.min.js"></script>
+  <script src="local-cartela-room.js"></script>
+</body>
+</html>

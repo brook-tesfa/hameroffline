@@ -1,0 +1,61 @@
+{
+  "name": "bingo-app-offline",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "main": "electron/main.cjs",
+  "homepage": "./",
+  "dependencies": {
+    "@dnd-kit/core": "^6.3.1",
+    "@dnd-kit/sortable": "^10.0.0",
+    "@emotion/react": "^11.11.0",
+    "@emotion/styled": "^11.11.0",
+    "@hookform/resolvers": "^3.3.0",
+    "@mui/icons-material": "^5.15.0",
+    "@mui/material": "^5.15.0",
+    "@react-pdf/renderer": "^3.1.0",
+    "@tanstack/react-query": "^5.0.0",
+    "@tanstack/react-table": "^8.0.0",
+    "@tanstack/react-virtual": "^3.0.0",
+    "axios": "^1.6.0",
+    "bcryptjs": "^2.4.3",
+    "cors": "^2.8.5",
+    "daisyui": "^4.10.0",
+    "date-fns": "^4.4.0",
+    "dotenv": "^16.3.0",
+    "express": "^4.18.0",
+    "formik": "^2.4.5",
+    "framer-motion": "^10.16.0",
+    "jotai": "^2.6.0",
+    "jsonwebtoken": "^9.0.2",
+    "jspdf": "^4.2.1",
+    "jspdf-autotable": "^5.0.8",
+    "lodash": "^4.17.21",
+    "matter-js": "^0.20.0",
+    "nedb-promises": "^6.2.3",
+    "node-machine-id": "^1.1.12",
+    "qrcodejs": "1.0.0",
+    "react": "^18.2.0",
+    "react-confetti": "^6.1.0",
+    "react-datepicker": "^9.1.0",
+    "react-dom": "^18.2.0",
+    "react-hook-form": "^7.48.0",
+    "react-icons": "^4.12.0",
+    "react-router-dom": "^6.20.0",
+    "react-toastify": "^9.1.0",
+    "sweetalert2": "^11.10.0",
+    "yup": "^1.3.0",
+    "zustand": "^4.4.0"
+  },
+  "build": {
+    "extraResources": [
+      {
+        "from": "resources/security",
+        "to": "security",
+        "filter": [
+          "**/*"
+        ]
+      }
+    ]
+  }
+}
