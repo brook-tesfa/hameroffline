@@ -118,14 +118,6 @@ jobs:
 
           Get-Content "release/SHA256SUMS.txt"
 
-      - name: Upload workflow artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: Hamero-Offline-Windows
-          path: |
-            release/*.exe
-            release/SHA256SUMS.txt
-          if-no-files-found: error
 
       - name: Create GitHub Release
         shell: pwsh
