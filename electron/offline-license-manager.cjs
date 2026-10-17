@@ -306,10 +306,10 @@ function getDeviceIdentity() {
 }
 
 function strictTpmRequired() {
-  return (
-    process.platform === 'win32' &&
-    app.isPackaged
-  );
+  // Prefer TPM whenever available, but do not reject older PCs.
+  // Windows machines without TPM use the existing SW-* compatibility
+  // identity and remain bound to that device code.
+  return false;
 }
 
 function getPublicKeyPath() {

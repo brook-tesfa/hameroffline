@@ -194,7 +194,7 @@
     <div id="message"></div>
 
     <div class="note">
-      Packaged Windows builds require TPM-backed hardware identity. Copying the app or its activation file to another computer will not produce a valid activation there.
+      This activation is bound to this computer. TPM hardware security is used automatically when available; older PCs use compatibility device-bound security.
     </div>
   </main>
 
@@ -301,7 +301,7 @@
           strictTpmRequired
         ) {
           status.textContent =
-            'Security: BLOCKED — TPM 2.0 is required for this Windows build.';
+            'Security: Compatibility — device-bound software identity.';
           status.className =
             'security bad';
           $('activate').disabled =

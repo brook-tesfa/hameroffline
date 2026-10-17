@@ -3706,21 +3706,9 @@ app.post('/api/offline/redeem-voucher', authenticateToken, async (req, res) => {
         return res.status(400).json({ message: 'Voucher code is required.' });
     }
 
-    const currentIdentity = getDeviceIdentity();
-
-    // Windows vouchers must be bound to the real TPM identity.
-    // Mac/Linux development can continue using DEV-* identities.
-    if (
-        process.platform === 'win32' &&
-        !currentIdentity.hardwareBound
-    ) {
-        return res.status(403).json({
-            success: false,
-            message: 'Voucher rejected: TPM_REQUIRED'
-        });
-    }
-
-    const currentMachineId = currentIdentity.deviceCode;
+    // Use the exact same canonical identity as activation.
+    // TPM-capable PCs use TPM-*; older PCs use SW-* compatibility.
+    const currentMachineId = getDeviceIdentity().deviceCode;
     const result = verifyDirectVoucher(voucherCode, currentMachineId);
 
     if (!result.valid) {
