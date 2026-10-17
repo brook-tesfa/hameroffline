@@ -1,0 +1,168 @@
+name: Build Windows Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "GitHub release tag"
+        required: true
+        default: "v1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows Installer
+    runs-on: windows-2022
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Show versions
+        shell: pwsh
+        run: |
+          node --version
+          npm --version
+
+      - name: Security checks
+        shell: pwsh
+        run: |
+          if (!(Test-Path "resources/security/license-public.pem")) {
+            throw "Missing resources/security/license-public.pem"
+          }
+
+          if (!(Test-Path "server/voucher-public-key.pem")) {
+            throw "Missing server/voucher-public-key.pem"
+          }
+
+          $privateKeys = git ls-files |
+            Select-String -Pattern "(^|/)(license-private|voucher-private|.*private.*)\.pem$"
+
+          if ($privateKeys) {
+            Write-Host "Private key files found:"
+            $privateKeys
+            throw "Private signing keys must never be packaged."
+          }
+
+          Write-Host "Security files verified."
+
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          if (Test-Path "package-lock.json") {
+            npm ci
+          }
+          else {
+            npm install
+          }
+
+      - name: Verify Electron version
+        shell: pwsh
+        run: |
+          npx electron --version
+
+      - name: Build Windows installer
+        shell: pwsh
+        run: |
+          npm run dist:win
+
+      - name: Verify installer
+        shell: pwsh
+        run: |
+          $installers = Get-ChildItem `
+            -Path "release" `
+            -Recurse `
+            -Filter "*.exe"
+
+          if (!$installers) {
+            throw "Windows installer was not generated."
+          }
+
+          Write-Host ""
+          Write-Host "Generated installers:"
+
+          foreach ($file in $installers) {
+            Write-Host $file.FullName
+            Write-Host ("Size: {0:N2} MB" -f ($file.Length / 1MB))
+          }
+
+      - name: Generate SHA256 checksums
+        shell: pwsh
+        run: |
+          $installers = Get-ChildItem `
+            -Path "release" `
+            -Recurse `
+            -Filter "*.exe"
+
+          $lines = @()
+
+          foreach ($file in $installers) {
+            $hash = Get-FileHash `
+              -Algorithm SHA256 `
+              -Path $file.FullName
+
+            $lines += "$($hash.Hash)  $($file.Name)"
+          }
+
+          $lines |
+            Out-File `
+              -Encoding ascii `
+              "release/SHA256SUMS.txt"
+
+          Get-Content "release/SHA256SUMS.txt"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Hamero-Offline-Windows
+          path: |
+            release/*.exe
+            release/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Create GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          $tag = $env:RELEASE_TAG
+
+          Write-Host "Release tag: $tag"
+
+          gh release view "$tag" 2>$null
+
+          if ($LASTEXITCODE -ne 0) {
+            gh release create "$tag" `
+              --title "Hamero Offline $tag" `
+              --generate-notes
+          }
+          else {
+            Write-Host "Release already exists. Updating assets."
+          }
+
+          $installers = Get-ChildItem `
+            -Path "release" `
+            -Recurse `
+            -Filter "*.exe"
+
+          foreach ($file in $installers) {
+            gh release upload "$tag" `
+              "$($file.FullName)" `
+              --clobber
+          }
+
+          gh release upload "$tag" `
+            "release/SHA256SUMS.txt" `
+            --clobber
+
+          Write-Host ""
+          Write-Host "Release completed:"
+          gh release view "$tag" --json url --jq '.url'

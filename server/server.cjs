@@ -62,7 +62,8 @@ const crypto = require('crypto');
   const { execSync } = require('child_process');
   let globalUserDataPath = null;
   const SECRET_KEY = 'YourSuperSecretKeyForBingoApp123'; 
-  const { machineIdSync } = require('node-machine-id'); // Add this
+  const { machineIdSync } = require('node-machine-id');
+const { getDeviceIdentity } = require('../electron/offline-license-manager.cjs'); // Add this
 
 
   const HOME_DIR = process.env.USERPROFILE || process.env.HOME;
@@ -3657,7 +3658,10 @@ const verifyDirectVoucher = (token, currentMachineId) => {
         if (!payload.voucherId || typeof payload.voucherId !== 'string') {
             return { valid: false, reason: 'MISSING_VOUCHER_ID' };
         }
-        if (payload.targetMachineId !== currentMachineId) {
+        if (
+            String(payload.targetMachineId || '').trim().toUpperCase() !==
+            String(currentMachineId || '').trim().toUpperCase()
+        ) {
             return { valid: false, reason: 'WRONG_MACHINE' };
         }
         if (!Number.isInteger(payload.amount) || payload.amount <= 0 || payload.amount > 100000000) {
@@ -3702,7 +3706,21 @@ app.post('/api/offline/redeem-voucher', authenticateToken, async (req, res) => {
         return res.status(400).json({ message: 'Voucher code is required.' });
     }
 
-    const currentMachineId = machineIdSync({ original: true });
+    const currentIdentity = getDeviceIdentity();
+
+    // Windows vouchers must be bound to the real TPM identity.
+    // Mac/Linux development can continue using DEV-* identities.
+    if (
+        process.platform === 'win32' &&
+        !currentIdentity.hardwareBound
+    ) {
+        return res.status(403).json({
+            success: false,
+            message: 'Voucher rejected: TPM_REQUIRED'
+        });
+    }
+
+    const currentMachineId = currentIdentity.deviceCode;
     const result = verifyDirectVoucher(voucherCode, currentMachineId);
 
     if (!result.valid) {

@@ -56,6 +56,38 @@
           "**/*"
         ]
       }
-    ]
+    ],
+    "appId": "com.hamero.offline",
+    "productName": "Hamero Offline",
+    "asar": true,
+    "artifactName": "Hamero-Offline-Setup-${version}.${ext}",
+    "directories": {
+      "output": "release"
+    },
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Hamero Offline"
+    }
+  },
+  "scripts": {
+    "start": "electron .",
+    "dist:win": "electron-builder --win nsis --x64 --publish never"
+  },
+  "devDependencies": {
+    "electron": "22.3.26",
+    "electron-builder": "24.13.3"
   }
 }

@@ -20,3 +20,5 @@ __pycache__/
 license-private.pem
 voucher-private.pem
 private-key.pem
+*.before-*
+release/
