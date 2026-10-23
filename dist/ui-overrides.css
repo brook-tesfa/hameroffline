@@ -1,0 +1,5 @@
+/* The selected state remains visible on each cartela button; the duplicate
+   comma-separated summary above the selector is intentionally hidden. */
+.selectcard-color.bingo-card > p:first-child {
+  display: none !important;
+}
