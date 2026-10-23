@@ -1,0 +1,169 @@
+.retailer-setup-gate {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483647;
+  display: grid;
+  place-items: center;
+  overflow: auto;
+  padding: 28px 18px;
+  color: #1f2937;
+  background:
+    radial-gradient(circle at 15% 15%, rgba(220, 38, 38, 0.22), transparent 34%),
+    radial-gradient(circle at 85% 85%, rgba(37, 99, 235, 0.2), transparent 36%),
+    #0b1020;
+  font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+.retailer-setup-card {
+  width: min(100%, 440px);
+  padding: 32px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 22px;
+  background: rgba(255, 255, 255, 0.97);
+  box-shadow: 0 28px 80px rgba(0, 0, 0, 0.4);
+}
+
+.retailer-setup-logo {
+  display: block;
+  width: auto;
+  height: 58px;
+  margin: 0 auto 24px;
+}
+
+.retailer-setup-loading {
+  display: flex;
+  min-height: 150px;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  color: #4b5563;
+  text-align: center;
+}
+
+.retailer-setup-loading p {
+  margin: 0;
+}
+
+.retailer-setup-spinner {
+  width: 34px;
+  height: 34px;
+  border: 4px solid #e5e7eb;
+  border-top-color: #b91c1c;
+  border-radius: 50%;
+  animation: retailer-setup-spin 0.75s linear infinite;
+}
+
+@keyframes retailer-setup-spin {
+  to { transform: rotate(360deg); }
+}
+
+#retailer-setup-form h1 {
+  margin: 4px 0 8px;
+  color: #111827;
+  font-size: 28px;
+  line-height: 1.15;
+  text-align: center;
+}
+
+.retailer-setup-eyebrow {
+  margin: 0;
+  color: #b91c1c;
+  font-size: 12px;
+  font-weight: 800;
+  letter-spacing: 0.12em;
+  text-align: center;
+  text-transform: uppercase;
+}
+
+.retailer-setup-copy,
+.retailer-setup-note {
+  color: #6b7280;
+  text-align: center;
+}
+
+.retailer-setup-copy {
+  margin: 0 0 24px;
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+.retailer-setup-note {
+  margin: 14px 0 0;
+  font-size: 12px;
+}
+
+#retailer-setup-form label {
+  display: block;
+  margin: 14px 0 6px;
+  color: #374151;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+#retailer-setup-form input {
+  box-sizing: border-box;
+  width: 100%;
+  height: 46px;
+  padding: 0 13px;
+  border: 1px solid #d1d5db;
+  border-radius: 10px;
+  outline: none;
+  color: #111827;
+  background: #fff;
+  font-size: 15px;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+#retailer-setup-form input:focus {
+  border-color: #b91c1c;
+  box-shadow: 0 0 0 3px rgba(185, 28, 28, 0.13);
+}
+
+#retailer-setup-submit,
+#retailer-setup-retry {
+  width: 100%;
+  min-height: 46px;
+  border: 0;
+  border-radius: 10px;
+  color: #fff;
+  background: #b91c1c;
+  font-size: 15px;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+#retailer-setup-retry {
+  width: auto;
+  min-width: 120px;
+  padding: 0 22px;
+}
+
+#retailer-setup-submit:hover,
+#retailer-setup-retry:hover {
+  background: #991b1b;
+}
+
+#retailer-setup-submit:disabled {
+  cursor: wait;
+  opacity: 0.65;
+}
+
+.retailer-setup-message {
+  min-height: 20px;
+  margin: 14px 0 10px;
+  color: #b91c1c;
+  font-size: 13px;
+  font-weight: 700;
+  text-align: center;
+}
+
+.retailer-setup-message.is-success {
+  color: #047857;
+}
+
+@media (max-width: 520px) {
+  .retailer-setup-card {
+    padding: 26px 20px;
+  }
+}

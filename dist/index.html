@@ -9,6 +9,19 @@
       localStorage.removeItem('token');
       sessionStorage.setItem('bingoAuthCheckedThisLaunch', '1');
     }
+
+    // Retailer builds never restore a legacy admin session.
+    try {
+      const savedToken = localStorage.getItem('token');
+      const savedUser = savedToken
+        ? JSON.parse(atob(savedToken.split('.')[1]))
+        : null;
+      if (savedUser && savedUser.role !== 'retail') {
+        localStorage.removeItem('token');
+      }
+    } catch (_error) {
+      localStorage.removeItem('token');
+    }
   </script>
 
     <meta charset="UTF-8" />
@@ -16,12 +29,73 @@
     <link rel="icon" type="image/svg+xml" href="./vite.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Bingo Offline</title>
+    <link rel="stylesheet" href="./retailer-setup.css" />
     <script type="module" crossorigin src="./assets/index-d3a2937d.js"></script>
     <link rel="stylesheet" href="./assets/index-33a5249f.css">
   </head>
   <body>
     <div id="root"></div>
+
+    <section id="retailer-setup-gate" class="retailer-setup-gate" aria-live="polite">
+      <div class="retailer-setup-card">
+        <img
+          class="retailer-setup-logo"
+          src="./assets/Dama_logo-691efcc9-b482abfb.svg"
+          alt="Dama"
+        />
+        <div id="retailer-setup-loading" class="retailer-setup-loading">
+          <span class="retailer-setup-spinner" aria-hidden="true"></span>
+          <p id="retailer-setup-loading-text">Preparing local account setup...</p>
+          <button id="retailer-setup-retry" type="button" hidden>Retry</button>
+        </div>
+        <form id="retailer-setup-form" hidden>
+          <p class="retailer-setup-eyebrow">One-time setup</p>
+          <h1>Create retailer account</h1>
+          <p class="retailer-setup-copy">
+            Choose the local name and password you will use whenever this app starts.
+          </p>
+
+          <label for="retailer-setup-name">Retailer name</label>
+          <input
+            id="retailer-setup-name"
+            name="username"
+            type="text"
+            minlength="3"
+            maxlength="40"
+            autocomplete="username"
+            required
+          />
+
+          <label for="retailer-setup-password">Password</label>
+          <input
+            id="retailer-setup-password"
+            name="password"
+            type="password"
+            minlength="6"
+            maxlength="128"
+            autocomplete="new-password"
+            required
+          />
+
+          <label for="retailer-setup-confirm">Confirm password</label>
+          <input
+            id="retailer-setup-confirm"
+            name="confirmPassword"
+            type="password"
+            minlength="6"
+            maxlength="128"
+            autocomplete="new-password"
+            required
+          />
+
+          <p id="retailer-setup-message" class="retailer-setup-message" role="status"></p>
+          <button id="retailer-setup-submit" type="submit">Create account</button>
+          <p class="retailer-setup-note">Balance is added later with your voucher.</p>
+        </form>
+      </div>
+    </section>
     
     <script defer src="./local-room-renderer.js"></script>
+    <script defer src="./retailer-setup.js"></script>
   </body>
 </html>

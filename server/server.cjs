@@ -1153,11 +1153,10 @@ const authenticateToken = (req, res, next) => {
 };
 
 const isAdmin = (req, res, next) => {
-    if (req.user && req.user.role === 'admin') {
-        next();
-    } else {
-        res.status(403).json({ message: 'Access denied: Admin role required.' });
-    }
+    // Admin management is intentionally unavailable in retailer builds.
+    // Keeping this middleware as a closed gate also invalidates any admin JWT
+    // left in local storage by an older release.
+    res.status(404).json({ message: 'Admin functions are not available.' });
 };
 
 // NEW HELPER FUNCTION: Get Current User Balance
@@ -1738,29 +1737,15 @@ async function checkBalanceAndSetStatus(userId) {
 // --- CORRECTED FUNCTION: setupInitialData ---
 async function setupInitialData() {
   try {
-    const adminUser = await User.findOne({ username: 'admin' });
-    if (!adminUser) {
-      console.log('No admin user found, creating default admin...');
-      const hashedPassword = await bcrypt.hash('adminpassword', 10);
-      const newAdmin = await User.insert({
-          username: 'admin',
-          password: hashedPassword,
-          role: 'admin',
-          isActive: true
-      });
-      console.log('Default admin user created.');
-
-      // The returned document might be an array or object
-      const createdAdmin = Array.isArray(newAdmin) ? newAdmin[0] : newAdmin;
-
-      await Transaction.insert({
-          userId: createdAdmin._id,
-          username: 'admin',
-          type: 'deposit',
-          amount: 10000,
-          timestamp: getVirtualDate()
-      });
-      console.log('Initial deposit for admin created.');
+    // Retail installations no longer have a local administrator. Remove an
+    // administrator left behind by an older build, but preserve all retailer
+    // accounts and their transaction history.
+    const removedAdmins = await User.remove(
+      { role: 'admin' },
+      { multi: true }
+    );
+    if (removedAdmins > 0) {
+      console.log(`[Server] Removed ${removedAdmins} legacy local admin account(s).`);
     }
 
     const defaultCashier = await CashierConfig.findOne({ game_type: 'BINGO' });
@@ -2263,6 +2248,166 @@ app.post('/api/system/activate', async (req, res) => {
 
 
 
+let retailerRegistrationInProgress = false;
+
+// The desktop license gate runs before the local server starts. These two
+// endpoints therefore exist only after this computer has been activated.
+app.get('/api/retailer-setup/status', async (req, res) => {
+  try {
+    const retailer = await User.findOne({
+      role: 'retail',
+      localSelfRegistered: true
+    });
+    res.status(200).json({
+      registrationRequired: !retailer
+    });
+  } catch (error) {
+    console.error('Retailer setup status error:', error);
+    res.status(500).json({ message: 'Could not check local account setup.' });
+  }
+});
+
+app.post('/api/retailer-setup/register', async (req, res) => {
+  if (retailerRegistrationInProgress) {
+    return res.status(409).json({ message: 'Account creation is already in progress.' });
+  }
+
+  retailerRegistrationInProgress = true;
+
+  try {
+    const username = String(req.body.username || '').trim();
+    const password = String(req.body.password || '');
+    const confirmPassword = String(req.body.confirmPassword || '');
+
+    if (username.length < 3 || username.length > 40) {
+      return res.status(400).json({ message: 'Name must be between 3 and 40 characters.' });
+    }
+
+    if (/\p{Cc}/u.test(username)) {
+      return res.status(400).json({ message: 'Name contains unsupported characters.' });
+    }
+
+    if (password.length < 6 || password.length > 128) {
+      return res.status(400).json({ message: 'Password must be between 6 and 128 characters.' });
+    }
+
+    if (password !== confirmPassword) {
+      return res.status(400).json({ message: 'Passwords do not match.' });
+    }
+
+    const existingRetailer = await User.findOne({
+      role: 'retail',
+      localSelfRegistered: true
+    });
+    if (existingRetailer) {
+      return res.status(409).json({ message: 'This installation already has a retailer account.' });
+    }
+
+    // Upgrade the retailer that owns the latest local activity so balances,
+    // vouchers, reports, and transaction history keep the same user ID.
+    // If the requested name already belongs to a legacy retailer, upgrade that
+    // exact account instead.
+    let retailerToUpgrade = await User.findOne({
+      username,
+      role: 'retail'
+    });
+
+    if (!retailerToUpgrade) {
+      const legacyRetailers = await User.find({ role: 'retail' });
+      const legacyRetailersById = new Map(
+        legacyRetailers.map((retailer) => [retailer._id, retailer])
+      );
+      const recentTransactions = await Transaction.find({})
+        .sort({ timestamp: -1 })
+        .limit(1000);
+      const latestRetailerTransaction = recentTransactions.find(
+        (transaction) => legacyRetailersById.has(transaction.userId)
+      );
+
+      if (latestRetailerTransaction) {
+        retailerToUpgrade = legacyRetailersById.get(
+          latestRetailerTransaction.userId
+        );
+      } else if (legacyRetailers.length === 1) {
+        retailerToUpgrade = legacyRetailers[0];
+      }
+    }
+
+    const usernameTaken = await User.findOne({ username });
+    if (
+      usernameTaken &&
+      (!retailerToUpgrade || usernameTaken._id !== retailerToUpgrade._id)
+    ) {
+      return res.status(409).json({ message: 'That name is already in use.' });
+    }
+
+    const hashedPassword = await bcrypt.hash(password, 10);
+    let createdRetailer;
+
+    if (retailerToUpgrade) {
+      await User.update(
+        { _id: retailerToUpgrade._id },
+        {
+          $set: {
+            username,
+            password: hashedPassword,
+            role: 'retail',
+            useTieredCommission: true,
+            localSelfRegistered: true,
+            registeredAt: getVirtualDate()
+          }
+        }
+      );
+      await Transaction.update(
+        { userId: retailerToUpgrade._id },
+        { $set: { username } },
+        { multi: true }
+      );
+      createdRetailer = await User.findOne({ _id: retailerToUpgrade._id });
+      console.log(
+        `[Server] Upgraded legacy retailer ${retailerToUpgrade._id} to local self-registration.`
+      );
+    } else {
+      const newRetailerDoc = await User.insert({
+        username,
+        password: hashedPassword,
+        role: 'retail',
+        isActive: false,
+        useTieredCommission: true,
+        localSelfRegistered: true,
+        createdAt: getVirtualDate()
+      });
+      createdRetailer = Array.isArray(newRetailerDoc)
+        ? newRetailerDoc[0]
+        : newRetailerDoc;
+    }
+    const token = jwt.sign(
+      {
+        userId: createdRetailer._id,
+        username: createdRetailer.username,
+        role: createdRetailer.role
+      },
+      JWT_SECRET,
+      { expiresIn: '7d' }
+    );
+
+    res.status(201).json({
+      message: 'Account created. Opening the game menu...',
+      token,
+      user: {
+        id: createdRetailer._id,
+        username: createdRetailer.username,
+        role: createdRetailer.role
+      }
+    });
+  } catch (error) {
+    console.error('Local retailer registration error:', error);
+    res.status(500).json({ message: 'Could not create the local retailer account.' });
+  } finally {
+    retailerRegistrationInProgress = false;
+  }
+});
+
 // --- REPLACE YOUR LOGIN ROUTE WITH THIS ---
 app.post('/api/login', async (req, res) => {
   try {
@@ -2371,7 +2516,11 @@ app.post('/api/login', async (req, res) => {
     // }
     // +++ END NEW RECOVERY LOGIC +++
 
-    if (!user) {
+    if (
+      !user ||
+      user.role !== 'retail' ||
+      user.localSelfRegistered !== true
+    ) {
       return res.status(400).json({ message: 'Invalid username or password.' });
     }
 
@@ -3905,79 +4054,13 @@ const startServer = async (userDataPath) => {
     }
 
     const targetUserDB = path.join(resolvedUserDataPath, 'users.db');
-    const targetTransDB = path.join(resolvedUserDataPath, 'transactions.db');
-
-    // Prefer packaged seed data when available, otherwise use the local development seed.
-    const prodPath = process.resourcesPath
-        ? path.join(process.resourcesPath, 'server', 'initial_data')
-        : null;
-    const devPath = path.join(__dirname, 'initial_data');
-    const sourcePath = prodPath && fs.existsSync(path.join(prodPath, 'users.db'))
-        ? prodPath
-        : devPath;
-
-    console.log(sourcePath === prodPath
-        ? '[Server] Mode: PRODUCTION (Found seeded data in resources)'
-        : '[Server] Mode: DEVELOPMENT (Using local initial_data)');
 
     if (!fs.existsSync(targetUserDB)) {
-        console.log('[Server] Target DB missing. Importing...');
-        const sourceUserDB = path.join(sourcePath, 'users.db');
-        const sourceTransDB = path.join(sourcePath, 'transactions.db');
-
-        try {
-            if (fs.existsSync(sourceUserDB)) {
-                fs.copyFileSync(sourceUserDB, targetUserDB);
-                console.log('[Server] ✅ Imported users.db');
-            } else {
-                console.error(`[Server] ❌ CRITICAL: Could not find users.db at ${sourceUserDB}`);
-            }
-
-            if (fs.existsSync(sourceTransDB)) {
-                fs.copyFileSync(sourceTransDB, targetTransDB);
-                console.log('[Server] ✅ Imported transactions.db');
-            }
-
-            // Rebuild-specific global marker: isolated from the original app and survives app-data deletion.
-            const markerPath = path.join(HOME_DIR, '.bingo_rebuild_sys_config_v1.dat');
-
-            if (fs.existsSync(markerPath)) {
-                console.log('[ANTI-CHEAT] ⚠️ Reinstall detected! Removing free starter balance.');
-
-                const bonusFile = path.join(resolvedUserDataPath, 'bonuses.db');
-                if (fs.existsSync(bonusFile)) {
-                    try { fs.unlinkSync(bonusFile); } catch(e) {}
-                }
-
-                const TempUserDB = Datastore.create({
-                    filename: targetUserDB,
-                    autoload: true,
-                    afterSerialization: (doc) => encrypt(doc),
-                    beforeDeserialization: (line) => decrypt(line)
-                });
-
-                await TempUserDB.update(
-                    { role: 'retail' },
-                    { $set: { isActive: false } },
-                    { multi: true }
-                );
-                console.log('[ANTI-CHEAT] All users deactivated. Admin must recharge/activate.');
-            } else {
-                console.log('[ANTI-CHEAT] First time install. Allowing starter balance.');
-                try {
-                    fs.writeFileSync(markerPath, `INSTALLED_ON_${new Date().toISOString()}`);
-                    if (process.platform === 'win32') {
-                        try { execSync(`attrib +h "${markerPath}"`); } catch(e) {}
-                    }
-                } catch (e) {
-                    console.error('Could not write install marker', e);
-                }
-            }
-        } catch (err) {
-            console.error('[Server] Import Failed:', err);
-        }
+        // NeDB creates the empty files below. A fresh retailer installation
+        // must not inherit bundled users, passwords, balances, or an admin.
+        console.log('[Server] Fresh installation: waiting for local retailer registration.');
     } else {
-        console.log('[Server] Database exists. Skipping import.');
+        console.log('[Server] Existing local retailer data found.');
     }
 
     const dbFile = (name) => path.join(resolvedUserDataPath, name);
