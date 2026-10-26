@@ -905,6 +905,25 @@ const generateBingoCard = (slipId, deckId = DEFAULT_CARTELA_DECK) => {
     return cardString;
 };
 
+const inferCartelaDeckIdFromPlayers = (players) => {
+    if (!Array.isArray(players) || players.length === 0) return null;
+
+    let bestDeckId = null;
+    let bestMatchCount = 0;
+    for (const deck of Object.values(CARTELA_DECKS)) {
+        const matchCount = players.reduce((count, player) => {
+            const expectedCard = deck.cards[String(player?.slipId)];
+            return count + (expectedCard && expectedCard === player?.bingoCard ? 1 : 0);
+        }, 0);
+        if (matchCount > bestMatchCount) {
+            bestDeckId = deck.id;
+            bestMatchCount = matchCount;
+        }
+    }
+
+    return bestMatchCount > 0 ? bestDeckId : null;
+};
+
  
  // --- CONTINUOUS VIRTUAL CLOCK (IGNORE PC CLOCK) ---
 let virtualClockData = {
@@ -3028,6 +3047,10 @@ app.post('/api/bingo-card/activate-tickets/:gameId', authenticateToken, async (r
     const { ticketIds, betAmount } = req.body
     if (!ticketIds || !Array.isArray(ticketIds) || ticketIds.length === 0) return res.status(400).json({ message: 'Invalid ticketIds.' });
     if (gameState.status !== 'waiting_for_players') return res.status(400).json({ message: 'Cannot activate tickets now.' });
+
+    // Always resolve the deck at activation time. The UI can reuse a waiting
+    // game, so its original snapshot may predate the user's Settings change.
+    gameState.cartelaDeck = await getSelectedCartelaDeckId();
     
     if (betAmount) {
         gameState.betAmount = Number(betAmount);
@@ -3081,7 +3104,13 @@ app.post('/api/bingo-card/activate-tickets/:gameId', authenticateToken, async (r
         // if (gameState.players.some(p => p.slipId === stringSlipId)) continue;
         const card = generateBingoCard(stringSlipId, gameState.cartelaDeck);
         if (card === null) return res.status(400).json({ message: `Card data not found for slip ID ${stringSlipId}.` });
-        playersAdded.push({ id: `P${stringSlipId}`, slipId: stringSlipId, bingoCard: card, status: 'Active' });
+        playersAdded.push({
+            id: `P${stringSlipId}`,
+            slipId: stringSlipId,
+            bingoCard: card,
+            cartelaDeck: gameState.cartelaDeck,
+            status: 'Active'
+        });
     }
     // gameState.players.push(...playersAdded);
     gameState.players = playersAdded; 
@@ -3128,7 +3157,8 @@ app.post('/api/bingo-card/activate-tickets/:gameId', authenticateToken, async (r
          }
          res.status(200).json({ 
              message: 'Tickets activated!', 
-             players: gameState.players, 
+             players: gameState.players,
+             cartelaDeck: gameState.cartelaDeck,
              gameId 
          });
 });
@@ -3677,7 +3707,14 @@ app.get('/api/cashiers/summary', authenticateToken, async (req, res) => {
 
 app.post('/api/bingo-game/restore', authenticateToken, async (req, res) => {
      try {
-         const { gameId, status, betAmount, houseEdge, winningPattern, players, drawnNumbers, uncalledNumbers, customPatternGrid } = req.body;
+         const { gameId, status, betAmount, houseEdge, winningPattern, players, drawnNumbers, uncalledNumbers, customPatternGrid, cartelaDeck: requestedCartelaDeck } = req.body;
+         const inferredCartelaDeck = inferCartelaDeckIdFromPlayers(players);
+         const cartelaDeck = requestedCartelaDeck
+             ? normalizeCartelaDeckId(requestedCartelaDeck)
+             : inferredCartelaDeck || await getSelectedCartelaDeckId();
+         const restoredPlayers = Array.isArray(players)
+             ? players.map((player) => ({ ...player, cartelaDeck }))
+             : [];
          
          const restoredState = {
               gameId,
@@ -3685,7 +3722,8 @@ app.post('/api/bingo-game/restore', authenticateToken, async (req, res) => {
              betAmount: Number(betAmount),
              houseEdge: Number(houseEdge),
              winningPattern,
-             players,
+             cartelaDeck,
+             players: restoredPlayers,
              drawnNumbers,
              lastCalledNumber: drawnNumbers.length > 0 ? { number: drawnNumbers[drawnNumbers.length - 1], letter: getBingoLetter(drawnNumbers[drawnNumbers.length - 1]) } : null,
              uncalledNumbers,
@@ -4005,7 +4043,8 @@ app.get('/api/bingo-game/:gameId/card/:slipId', authenticateToken, (req, res) =>
     // Return the specific details needed by the frontend modal
     res.status(200).json({
         slipId: player.slipId,
-        bingoCard: player.bingoCard // This is the 'B1-2-3...' string
+        bingoCard: player.bingoCard, // This is the 'B1-2-3...' string
+        cartelaDeck: player.cartelaDeck || gameState.cartelaDeck
     });
 });
 
