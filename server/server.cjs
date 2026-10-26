@@ -1830,6 +1830,29 @@ async function getSelectedCartelaDeckId() {
   return normalizeCartelaDeckId(config?.cartelaDeck);
 }
 
+async function getCommissionQuote(user, playerCount, betAmount, fallbackPercentage) {
+  const normalizedPlayerCount = Math.max(0, Number(playerCount) || 0);
+  const normalizedBetAmount = Math.max(0, Number(betAmount) || 0);
+  let percentage = Math.max(0, Number(fallbackPercentage) || 0);
+  let tierLabel = null;
+
+  if (user?.useTieredCommission) {
+    const userTiers = await CommissionTier.find({ userId: user._id });
+    const applicableTier = userTiers.find((tier) => (
+      normalizedPlayerCount >= Number(tier.min) &&
+      normalizedPlayerCount <= Number(tier.max)
+    ));
+    if (applicableTier) {
+      percentage = Math.max(0, Number(applicableTier.percentage) || 0);
+      tierLabel = applicableTier.label || null;
+    }
+  }
+
+  const totalPot = normalizedPlayerCount * normalizedBetAmount;
+  const commissionAmount = Number((totalPot * (percentage / 100)).toFixed(2));
+  return { totalPot, percentage, commissionAmount, tierLabel };
+}
+
 
 // --- Authentication Middleware ---
 
@@ -3062,22 +3085,25 @@ app.post('/api/bingo-card/activate-tickets/:gameId', authenticateToken, async (r
     if (!user) return res.status(404).json({ message: 'User not found.' });
     if (!user.isActive) return res.status(403).json({ message: 'Your account is inactive.' });
 
-    const totalBetCost = gameState.betAmount * ticketIds.length;
     const currentBalance = await getCurrentUserBalance(user._id);
     if (currentBalance <= 0) {
         return res.status(403).json({ message: "Balance is " + currentBalance.toFixed(2) + ". Game Blocked." });
     }
-    if (!user.isActive) return res.status(403).json({ message: 'Account Inactive.' });
-    // if (currentBalance < totalBetCost) {
-    //     return res.status(403).json({ message: `Insufficient balance.` });
-    // }
-    const totalPotentialPot = gameState.betAmount * ticketIds.length;
-    const expectedCommission = (totalPotentialPot * (gameState.houseEdge / 100));
- 
-    // 2. Block if the balance cannot cover the expected profit (Usage)
-    if (currentBalance < expectedCommission) {
+
+    const commissionQuote = await getCommissionQuote(
+        user,
+        ticketIds.length,
+        gameState.betAmount,
+        gameState.houseEdge
+    );
+    gameState.commissionPercentage = commissionQuote.percentage;
+    gameState.commissionAmount = commissionQuote.commissionAmount;
+
+    // The balance is a commission wallet. Ticket sales themselves are not
+    // deducted, so only the calculated commission must be covered.
+    if (currentBalance < commissionQuote.commissionAmount) {
         return res.status(403).json({ 
-            message: `Security Block: You need at least ${expectedCommission.toFixed(2)} ETB to run a game with ${ticketIds.length} players at this bet amount. Your balance: ${currentBalance.toFixed(2)}` 
+            message: `Security Block: This game requires ${commissionQuote.commissionAmount.toFixed(2)} ETB commission (${commissionQuote.percentage}%). Your balance: ${currentBalance.toFixed(2)} ETB.`
         });
     }
  
@@ -3130,22 +3156,13 @@ app.post('/api/bingo-card/activate-tickets/:gameId', authenticateToken, async (r
              }));
              if (betTransactions.length > 0) {
                  await Transaction.insert(betTransactions);
-                 let houseEdgePercentage = gameState.houseEdge;
-                 if (user && user.useTieredCommission) {
-                     const userTiers = await CommissionTier.find({ userId: req.user.userId });
-                     const applicableTier = userTiers.find(t => playersAdded.length >= t.min && playersAdded.length <= t.max);
-                     if (applicableTier) houseEdgePercentage = applicableTier.percentage;
-                 }
- 
-                 const totalPot = gameState.betAmount * playersAdded.length;
-                 const expectedCommission = totalPot * (houseEdgePercentage / 100);
-                 if (expectedCommission > 0) {
+                 if (commissionQuote.commissionAmount > 0) {
                      await Transaction.insert({
                          userId: req.user.userId,
                          username: req.user.username,
                          gameId: gameState.gameId,
                          type: 'commission_charge',
-                         amount: expectedCommission,
+                         amount: commissionQuote.commissionAmount,
                          timestamp: getVirtualDate(),
                          notes: `Commission Charge: Game ${gameState.gameId}`
                      });
@@ -3159,6 +3176,9 @@ app.post('/api/bingo-card/activate-tickets/:gameId', authenticateToken, async (r
              message: 'Tickets activated!', 
              players: gameState.players,
              cartelaDeck: gameState.cartelaDeck,
+             commissionPercentage: commissionQuote.percentage,
+             commissionCharged: commissionQuote.commissionAmount,
+             totalTicketValue: commissionQuote.totalPot,
              gameId 
          });
 });
@@ -3453,14 +3473,19 @@ app.post('/api/bingo-game/:gameId/verify-bet', authenticateToken, async (req, re
         }
 
         const user = await User.findOne({ _id: userId });
-        let houseEdgePercentage = gameState.houseEdge;
-        if (user && user.useTieredCommission) {
-            const userTiers = await CommissionTier.find({ userId: userId });
-            const applicableTier = userTiers.find(t => gameState.players.length >= t.min && gameState.players.length <= t.max);
-            if (applicableTier) houseEdgePercentage = applicableTier.percentage;
+        let houseEdgePercentage = Number(gameState.commissionPercentage);
+        if (!Number.isFinite(houseEdgePercentage)) {
+            const commissionQuote = await getCommissionQuote(
+                user,
+                gameState.players.length,
+                gameState.betAmount,
+                gameState.houseEdge
+            );
+            houseEdgePercentage = commissionQuote.percentage;
         }
 
-        const winningAmount = parseFloat((gameState.players.length * gameState.betAmount * (1 - (houseEdgePercentage / 100))).toFixed(2));
+        const totalPot = gameState.players.length * gameState.betAmount;
+        const winningAmount = parseFloat((totalPot * (1 - (houseEdgePercentage / 100))).toFixed(2));
 
         // const existingBet = await Transaction.count({ gameId: gameId, type: 'bet' });
         // if (existingBet === 0) {
@@ -3480,7 +3505,6 @@ app.post('/api/bingo-game/:gameId/verify-bet', authenticateToken, async (req, re
         notes: "Phase 2 Win"
      });
 
-     const totalPot = gameState.players.length * gameState.betAmount;
          const houseProfit = totalPot - winningAmount;
          const existingCommission = await Transaction.findOne({ gameId: gameState.gameId, type: 'commission_charge' });
           if (!existingCommission && houseProfit > 0) {
