@@ -284,12 +284,17 @@
   }
 
   function totalCards() {
+    const configuredTotal = Number(
+      window.__BINGO_CARTELA_DECK_STATE__?.totalCards
+    );
+
+    if (Number.isInteger(configuredTotal) && configuredTotal > 0) {
+      return configuredTotal;
+    }
+
     if (!cardMap.size) return TOTAL_FALLBACK;
 
-    return Math.max(
-      TOTAL_FALLBACK,
-      ...cardMap.keys()
-    );
+    return Math.max(...cardMap.keys());
   }
 
   function elementSelected(el) {
@@ -324,12 +329,16 @@
   function desktopState() {
     syncSelectionSetFromDOM();
 
+    const deck =
+      window.__BINGO_CARTELA_DECK_STATE__ ||
+      { id: 'africa', label: 'Africa Cartela' };
+
     return {
       totalCards: totalCards(),
       selectedCards: [...selectedCards]
         .sort((a, b) => a - b),
-      cartelaType: 'default',
-      cartelaLabel: 'Cartela'
+      cartelaType: deck.id,
+      cartelaLabel: deck.label
     };
   }
 
@@ -980,6 +989,11 @@
       'click',
       handleDesktopClick,
       true
+    );
+
+    window.addEventListener(
+      'bingo-cartela-deck-change',
+      () => scheduleDesktopState(0)
     );
 
     try {
