@@ -6,6 +6,7 @@ const perfProfiler = require('./perf-server-profiler.cjs');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const cors = require('cors');
+const crypto = require('crypto');
 
 const Datastore = require('nedb-promises');
 const path = require('path');
@@ -13,7 +14,8 @@ const path = require('path');
 const app = express();
 const PORT = process.env.PORT || 5000;
 
-const JWT_SECRET = process.env.JWT_SECRET || 'offline_secret_key_12345';
+let JWT_SECRET = null;
+let SECRET_KEY = null;
 
 
 app.use(cors({
@@ -50,20 +52,152 @@ if (process.env.BINGO_DEBUG_HTTP === '1') {
     });
 }
 
-// In-memory store for active game sessions. Game state is volatile and resets on server restart.
+// In-memory cache backed by gameSessions.db. The database copy is authoritative
+// across application restarts; the map only keeps live requests fast.
 const activeGames = new Map();
+const gameLocks = new Map();
+
+async function withGameLock(gameId, operation) {
+    const previous = gameLocks.get(gameId) || Promise.resolve();
+    let release;
+    const current = new Promise((resolve) => { release = resolve; });
+    gameLocks.set(gameId, current);
+    await previous;
+    try {
+        return await operation();
+    } finally {
+        release();
+        if (gameLocks.get(gameId) === current) gameLocks.delete(gameId);
+    }
+}
+
+function getOwnedGame(req, res) {
+    const gameState = activeGames.get(req.params.gameId);
+    if (!gameState || gameState.userId !== req.user.userId) {
+        res.status(404).json({ message: 'Game not found.' });
+        return null;
+    }
+    return gameState;
+}
+
+function publicGameState(gameState) {
+    return {
+        gameId: gameState.gameId,
+        status: gameState.status,
+        betAmount: gameState.betAmount,
+        houseEdge: gameState.houseEdge,
+        winningPattern: gameState.winningPattern,
+        cartelaDeck: gameState.cartelaDeck,
+        players: gameState.players,
+        drawnNumbers: gameState.drawnNumbers,
+        lastCalledNumber: gameState.lastCalledNumber,
+        uncalledNumbersCount: gameState.uncalledNumbers.length,
+        customPatternGrid: gameState.customPatternGrid,
+        commissionPercentage: gameState.commissionPercentage,
+        commissionAmount: gameState.commissionAmount,
+        totalTicketValue: gameState.totalTicketValue,
+        claimedBonuses: gameState.claimedBonuses,
+    };
+}
+
+async function persistGameState(gameState) {
+    if (!GameSession) throw new Error('Game session datastore is not ready.');
+    const { _id, ...persistedState } = gameState;
+    await GameSession.update(
+        { gameId: gameState.gameId },
+        { $set: { ...persistedState, updatedAt: getVirtualDate() } },
+        { upsert: true }
+    );
+}
+
+async function retireGameState(gameState) {
+    await GameSession.update(
+        { gameId: gameState.gameId, userId: gameState.userId },
+        { $set: { status: 'ended', updatedAt: getVirtualDate() } }
+    );
+    activeGames.delete(gameState.gameId);
+}
 
 let availableVouchers = {}; // This will hold all voucher codes in memory
 
 const fs = require('fs');
-const crypto = require('crypto');
+const {
+  SUPPORTED_PATTERNS,
+  calculateFrozenPrize,
+  calculateWalletBalance,
+  getWinningLines: checkWinningPattern,
+  parseReportRange,
+  secureShuffle,
+  validateCustomPattern,
+} = require('./game-rules.cjs');
 
 
   const { execSync } = require('child_process');
   let globalUserDataPath = null;
-  const SECRET_KEY = 'YourSuperSecretKeyForBingoApp123'; 
   const { machineIdSync } = require('node-machine-id');
 const { getDeviceIdentity } = require('../electron/offline-license-manager.cjs'); // Add this
+
+const MIN_SECRET_BYTES = 32;
+
+function validateSecret(name, value) {
+  const normalized = String(value || '').trim();
+  if (Buffer.byteLength(normalized, 'utf8') < MIN_SECRET_BYTES) {
+    throw new Error(`${name} must contain at least ${MIN_SECRET_BYTES} bytes.`);
+  }
+  return normalized;
+}
+
+function initializeRuntimeSecrets(userDataPath) {
+  const configuredJwtSecret = String(process.env.JWT_SECRET || '').trim();
+  const configuredDataKey = String(process.env.BINGO_DATA_KEY || '').trim();
+  const isDesktopRuntime = process.env.IS_ELECTRON_APP === 'true';
+
+  if (!isDesktopRuntime) {
+    JWT_SECRET = validateSecret('JWT_SECRET', configuredJwtSecret);
+    SECRET_KEY = crypto
+      .createHash('sha256')
+      .update(validateSecret('BINGO_DATA_KEY', configuredDataKey))
+      .digest();
+    return;
+  }
+
+  const secretFilePath = path.join(userDataPath, '.runtime-secrets.json');
+  let storedSecrets = {};
+
+  if (fs.existsSync(secretFilePath)) {
+    storedSecrets = JSON.parse(fs.readFileSync(secretFilePath, 'utf8'));
+  } else {
+    const existingDatabase = fs.existsSync(userDataPath) && fs
+      .readdirSync(userDataPath)
+      .some((name) => name.endsWith('.db') && fs.statSync(path.join(userDataPath, name)).size > 0);
+
+    if (existingDatabase && (!configuredJwtSecret || !configuredDataKey)) {
+      throw new Error(
+        'Existing encrypted data was found without runtime secrets. Set JWT_SECRET and BINGO_DATA_KEY before starting the app.'
+      );
+    }
+
+    storedSecrets = {
+      jwtSecret: configuredJwtSecret || crypto.randomBytes(48).toString('base64'),
+      dataKey: configuredDataKey || crypto.randomBytes(48).toString('base64'),
+    };
+    fs.writeFileSync(secretFilePath, `${JSON.stringify(storedSecrets, null, 2)}\n`, {
+      encoding: 'utf8',
+      mode: 0o600,
+      flag: 'wx',
+    });
+    try { fs.chmodSync(secretFilePath, 0o600); } catch {}
+  }
+
+  JWT_SECRET = validateSecret(
+    'JWT_SECRET',
+    configuredJwtSecret || storedSecrets.jwtSecret
+  );
+  SECRET_KEY = crypto
+    .createHash('sha256')
+    .update(validateSecret('BINGO_DATA_KEY', configuredDataKey || storedSecrets.dataKey))
+    .digest();
+}
 
 
   const HOME_DIR = process.env.USERPROFILE || process.env.HOME;
@@ -1033,7 +1167,7 @@ const getVirtualDate = () => new Date(virtualClockData.currentVirtualTime);
 
 
 
-let User, Transaction, CashierConfig, CommissionTier, UsedVoucher, Bonus; // Use let instead of const
+let User, Transaction, CashierConfig, CommissionTier, UsedVoucher, Bonus, GameSession; // Initialized by startServer.
 
 // --- OFFLINE-ONLY LOCAL DATA MODE ---
 console.log('SERVER: Running in OFFLINE-ONLY mode with local NeDB storage.');
@@ -1041,7 +1175,6 @@ console.log('SERVER: Database initialization is deferred to startServer().');
 
 function loadVouchers() {
   console.log("[Server] Attempting to load and decrypt vouchers...");
-  const SECRET_KEY = 'YourSuperSecretKeyForBingoApp123'; // Your correct 32-character key
 
   try {
 
@@ -1099,8 +1232,6 @@ function loadVouchers() {
   }
 }
   
-  loadVouchers(); // Call the function to load codes on startup
-
 // --- Helper Functions ---
 const getBingoLetter = (num) => {
   if (num >= 1 && num <= 15) return 'B';
@@ -1142,49 +1273,10 @@ const parseBingoCardString = (cardString) => {
 // + Add this function to generate a natural, balanced Bingo number queue
 // + Replace generateBalancedNumberQueue with this improved version
 function generateBalancedNumberQueue() {
-  // 1. Generate columns
-  const B = Array.from({ length: 15 }, (_, i) => i + 1);
-  const I = Array.from({ length: 15 }, (_, i) => i + 16);
-  const N = Array.from({ length: 15 }, (_, i) => i + 31);
-  const G = Array.from({ length: 15 }, (_, i) => i + 46);
-  const O = Array.from({ length: 15 }, (_, i) => i + 61);
-
-  // 2. Shuffle each column
-  const shuffle = arr => arr.sort(() => Math.random() - 0.5);
-  const shuffledB = shuffle(B);
-  const shuffledI = shuffle(I);
-  const shuffledN = shuffle(N);
-  const shuffledG = shuffle(G);
-  const shuffledO = shuffle(O);
-
-  // 3. Interleave in shuffled blocks (prevents clumping)
-  const columns = [shuffledB, shuffledI, shuffledN, shuffledG, shuffledO];
-  const queue = [];
-  let index = 0;
-  while (queue.length < 75) {
-    const block = [];
-    for (const col of columns) {
-      if (index < col.length) {
-        block.push(col[index]);
-      }
-    }
-    queue.push(...shuffle(block)); // Allows B,B or I,I occasionally
-    index++;
-  }
-
-  // 4. 🔥 NEW: Apply a LOCAL (windowed) shuffle to add subtle randomness
-  //    This breaks up any rhythm while preserving column balance.
-  const windowSize = 7; // Shuffle within windows of 7 numbers
-  for (let i = 0; i < queue.length; i += windowSize) {
-    const windowEnd = Math.min(i + windowSize, queue.length);
-    const window = queue.slice(i, windowEnd);
-    shuffle(window);
-    for (let j = 0; j < window.length; j++) {
-      queue[i + j] = window[j];
-    }
-  }
-
-  return queue;
+  // A cryptographically strong Fisher-Yates shuffle gives every one of the
+  // 75! valid call orders equal probability. Artificial column balancing made
+  // previous games predictable and biased.
+  return secureShuffle(Array.from({ length: 75 }, (_, index) => index + 1));
 }
 
 const authenticateToken = (req, res, next) => {
@@ -1220,21 +1312,7 @@ async function getCurrentUserBalance(userId) {
         () => Transaction.find({ userId }).sort({ timestamp: 1 }),
         { userId }
     );
-    let balance = 0;
-    console.log('--- START BALANCE CALCULATION ---');
-    userTransactions.forEach(t => {
-        console.log(`Type: ${t.type} | Amount: ${t.amount} | Note: "${t.notes}" | ID: ${t._id}`);
-        if (['deposit', 'cancellation'].includes(t.type) && t.notes !== 'Starter Credit') {
-            balance += t.amount;
-        } else if (t.type === 'win' && !(t.notes && t.notes.includes('Phase 2'))) {
-            balance += t.amount;
-        } else if (['withdrawal', 'deactivation_charge', 'commission_charge'].includes(t.type)) {
-            balance -= t.amount;
-        }
-    });
-    console.log('FINAL BALANCE RESULT:', balance);
-    console.log('--- END BALANCE CALCULATION ---');
-    return balance;
+    return calculateWalletBalance(userTransactions);
 }
 
 
@@ -1619,20 +1697,7 @@ const checkPattern = (markedGrid, patternName, customPatternGrid = null) => {
 // --- CORRECTED HELPER: calculateBalanceUpToDate ---
 async function calculateBalanceUpToDate(userId, upToDate) {
     const userTransactions = await Transaction.find({ userId, timestamp: { $lt: upToDate } }).sort({ timestamp: 1 });
-    let balance = 0;
-    console.log(`--- CALCULATING START-BALANCE BEFORE: ${upToDate} ---`);
-    console.log(`Found ${userTransactions.length} older transactions.`);
-    userTransactions.forEach(t => {
-        if (['deposit', 'cancellation'].includes(t.type) && t.notes !== 'Starter Credit') {
-            balance += t.amount;
-        } else if (t.type === 'win' && !(t.notes && t.notes.includes('Phase 2'))) {
-            balance += t.amount;
-        } else if (['withdrawal', 'deactivation_charge', 'commission_charge'].includes(t.type)) {
-            balance -= t.amount;
-        }
-    });
-    console.log('START-BALANCE RESULT:', balance);
-    return balance;
+    return calculateWalletBalance(userTransactions);
 }
 
 
@@ -1833,7 +1898,7 @@ async function getSelectedCartelaDeckId() {
 async function getCommissionQuote(user, playerCount, betAmount, fallbackPercentage) {
   const normalizedPlayerCount = Math.max(0, Number(playerCount) || 0);
   const normalizedBetAmount = Math.max(0, Number(betAmount) || 0);
-  let percentage = Math.max(0, Number(fallbackPercentage) || 0);
+  let percentage = Math.min(100, Math.max(0, Number(fallbackPercentage) || 0));
   let tierLabel = null;
 
   if (user?.useTieredCommission) {
@@ -1843,7 +1908,7 @@ async function getCommissionQuote(user, playerCount, betAmount, fallbackPercenta
       normalizedPlayerCount <= Number(tier.max)
     ));
     if (applicableTier) {
-      percentage = Math.max(0, Number(applicableTier.percentage) || 0);
+      percentage = Math.min(100, Math.max(0, Number(applicableTier.percentage) || 0));
       tierLabel = applicableTier.label || null;
     }
   }
@@ -2952,10 +3017,12 @@ app.patch('/api/cartela-deck', authenticateToken, async (req, res) => {
     let waitingGamesUpdated = 0;
     for (const gameState of activeGames.values()) {
       if (
+        gameState.userId === req.user.userId &&
         gameState.status === 'waiting_for_players' &&
         (!Array.isArray(gameState.players) || gameState.players.length === 0)
       ) {
         gameState.cartelaDeck = requestedDeckId;
+        await persistGameState(gameState);
         waitingGamesUpdated += 1;
       }
     }
@@ -2995,59 +3062,78 @@ app.get('/api/bingo-card/default', authenticateToken, async (req, res) => {
 // BAe: POST /api/bingo-game/generate
 app.post('/api/bingo-game/generate', authenticateToken, async (req, res) => {
   try {
-    // ADD customPatternDefinition to destructuring
+    return await withGameLock(`user:${req.user.userId}`, async () => {
     const currentBalance = await getCurrentUserBalance(req.user.userId);
-     if (currentBalance <= 0) {
-         return res.status(403).json({ message: "Cannot start game. Balance is " + currentBalance.toFixed(2) });
-     }
-    const { betAmount, houseEdge, winningPattern,customPatternDefinition } = req.body;
-    const user = req.user;
+    if (currentBalance <= 0) {
+      return res.status(403).json({ message: `Cannot start game. Balance is ${currentBalance.toFixed(2)}` });
+    }
+
+    const existingGame = Array.from(activeGames.values()).find((game) =>
+      game.userId === req.user.userId && ['waiting_for_players', 'in_progress', 'claims_only'].includes(game.status));
+    if (existingGame) {
+      if (existingGame.status === 'waiting_for_players') {
+        return res.status(200).json({
+          message: 'Existing waiting game resumed.',
+          gameId: existingGame.gameId,
+          gameState: publicGameState(existingGame),
+          resumed: true,
+        });
+      }
+      return res.status(409).json({
+          message: 'Finish or resume your existing game before creating another one.',
+          gameId: existingGame.gameId,
+          gameState: publicGameState(existingGame),
+        });
+    }
+
+    const { betAmount, houseEdge, winningPattern, customPatternDefinition } = req.body;
+    const normalizedBetAmount = Number(betAmount);
+    const normalizedHouseEdge = Number(houseEdge);
     const cartelaDeck = await getSelectedCartelaDeckId();
 
-    if (!betAmount || !houseEdge || !winningPattern) {
-      return res.status(400).json({ message: 'Missing game parameters.' });
+    if (!Number.isFinite(normalizedBetAmount) || normalizedBetAmount <= 0 ||
+        !Number.isFinite(normalizedHouseEdge) || normalizedHouseEdge < 0 || normalizedHouseEdge > 100 ||
+        !SUPPORTED_PATTERNS.has(winningPattern)) {
+      return res.status(400).json({ message: 'Invalid game parameters.' });
     }
 
-    // Validate custom pattern if selected
-    if (winningPattern === 'custom' && (!customPatternDefinition || !Array.isArray(customPatternDefinition) || customPatternDefinition.length !== 5)) {
-        return res.status(400).json({ message: 'Invalid custom pattern definition provided.' });
+    if (winningPattern === 'custom' && !validateCustomPattern(customPatternDefinition)) {
+      return res.status(400).json({ message: 'Custom pattern must be a non-empty 5 by 5 boolean grid.' });
     }
 
-    const gameId = `GAME_${Date.now()}_${Math.random().toString(36).substr(2, 5).toUpperCase()}`;
-    // activeGames.clear();
-
-    const initialNumbers = Array.from({ length: 75 }, (_, i) => i + 1);
-    shuffleArray(initialNumbers);
+    const gameId = `GAME_${Date.now()}_${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
 
     const newGameState = {
       gameId,
+      userId: req.user.userId,
+      username: req.user.username,
       status: 'waiting_for_players',
-      betAmount: Number(betAmount),
-      houseEdge: Number(houseEdge),
+      betAmount: normalizedBetAmount,
+      houseEdge: normalizedHouseEdge,
       winningPattern,
       cartelaDeck,
       players: [],
       drawnNumbers: [],
       lastCalledNumber: null,
-    //   uncalledNumbers: Array.from({ length: 75 }, (_, i) => i + 1).sort(() => Math.random() - 0.5),
-   uncalledNumbers: initialNumbers,
+      uncalledNumbers: generateBalancedNumberQueue(),
       startTime: getVirtualDate(),
-      // CONDITIONAL: Store customPatternGrid if the pattern is 'custom'
       customPatternGrid: winningPattern === 'custom' ? customPatternDefinition : null,
       useTieredCommission: true,
       claimedBonuses: [],
+      winnerClaimed: false,
+      commissionPercentage: null,
+      commissionAmount: 0,
+      totalTicketValue: 0,
     };
 
-    
+    await persistGameState(newGameState);
     activeGames.set(gameId, newGameState);
-    console.log(`Game ${gameId} generated/started by ${user.username} (in-memory).`);
+    console.log(`Game ${gameId} generated by ${req.user.username}.`);
     res.status(200).json({
-      message: 'Game generated successfully!', gameId: newGameState.gameId,
-      gameState: { status: newGameState.status, players: newGameState.players,
-          drawnNumbers: newGameState.drawnNumbers, lastCalledNumber: newGameState.lastCalledNumber,
-          cartelaDeck: newGameState.cartelaDeck,
-          uncalledNumbers: newGameState.uncalledNumbers.length,
-      }
+      message: 'Game generated successfully!',
+      gameId: newGameState.gameId,
+      gameState: publicGameState(newGameState),
+    });
     });
   } catch (error) {
     console.error('Error generating game:', error);
@@ -3063,124 +3149,125 @@ app.post('/api/bingo-game/generate', authenticateToken, async (req, res) => {
 // --- REPLACE your activate-tickets endpoint with this ---
 // --- CORRECTED ENDPOINT: Activate Tickets ---
 app.post('/api/bingo-card/activate-tickets/:gameId', authenticateToken, async (req, res) => {
-    
     const { gameId } = req.params;
-    const gameState = activeGames.get(gameId);
-    if (!gameState) return res.status(404).json({ message: 'Game not found.' });
-    const { ticketIds, betAmount } = req.body
-    if (!ticketIds || !Array.isArray(ticketIds) || ticketIds.length === 0) return res.status(400).json({ message: 'Invalid ticketIds.' });
-    if (gameState.status !== 'waiting_for_players') return res.status(400).json({ message: 'Cannot activate tickets now.' });
+    await withGameLock(gameId, async () => {
+        const gameState = getOwnedGame(req, res);
+        if (!gameState) return;
+        if (gameState.status !== 'waiting_for_players') {
+            return res.status(400).json({ message: 'Tickets can only be activated before the game starts.' });
+        }
 
-    // Always resolve the deck at activation time. The UI can reuse a waiting
-    // game, so its original snapshot may predate the user's Settings change.
-    gameState.cartelaDeck = await getSelectedCartelaDeckId();
-    
-    if (betAmount) {
-        gameState.betAmount = Number(betAmount);
-    }
-    // THE FIX IS HERE
-    const user = await User.findOne({ _id: req.user.userId });
-    // ... (The rest of your function is correct)
+        const ticketIds = Array.isArray(req.body.ticketIds) ? req.body.ticketIds.map(String) : [];
+        const uniqueTicketIds = [...new Set(ticketIds)];
+        if (uniqueTicketIds.length === 0 || uniqueTicketIds.length !== ticketIds.length) {
+            return res.status(400).json({ message: 'Ticket IDs must be a non-empty list without duplicates.' });
+        }
 
-    if (!user) return res.status(404).json({ message: 'User not found.' });
-    if (!user.isActive) return res.status(403).json({ message: 'Your account is inactive.' });
+        if (gameState.players.length > 0) {
+            const existing = gameState.players.map((player) => player.slipId).sort();
+            const requested = [...uniqueTicketIds].sort();
+            if (JSON.stringify(existing) === JSON.stringify(requested)) {
+                return res.status(200).json({
+                    message: 'Tickets were already activated.',
+                    players: gameState.players,
+                    cartelaDeck: gameState.cartelaDeck,
+                    commissionPercentage: gameState.commissionPercentage,
+                    commissionCharged: gameState.commissionAmount,
+                    totalTicketValue: gameState.totalTicketValue,
+                    gameId,
+                });
+            }
+            return res.status(409).json({ message: 'Tickets are already activated. Unassign tickets before changing the selection.' });
+        }
 
-    const currentBalance = await getCurrentUserBalance(user._id);
-    if (currentBalance <= 0) {
-        return res.status(403).json({ message: "Balance is " + currentBalance.toFixed(2) + ". Game Blocked." });
-    }
+        const requestedBet = req.body.betAmount === undefined ? gameState.betAmount : Number(req.body.betAmount);
+        if (!Number.isFinite(requestedBet) || requestedBet <= 0) {
+            return res.status(400).json({ message: 'Invalid bet amount.' });
+        }
 
-    const commissionQuote = await getCommissionQuote(
-        user,
-        ticketIds.length,
-        gameState.betAmount,
-        gameState.houseEdge
-    );
-    gameState.commissionPercentage = commissionQuote.percentage;
-    gameState.commissionAmount = commissionQuote.commissionAmount;
+        const user = await User.findOne({ _id: req.user.userId });
+        if (!user) return res.status(404).json({ message: 'User not found.' });
+        if (!user.isActive) return res.status(403).json({ message: 'Your account is inactive.' });
 
-    // The balance is a commission wallet. Ticket sales themselves are not
-    // deducted, so only the calculated commission must be covered.
-    if (currentBalance < commissionQuote.commissionAmount) {
-        return res.status(403).json({ 
-            message: `Security Block: This game requires ${commissionQuote.commissionAmount.toFixed(2)} ETB commission (${commissionQuote.percentage}%). Your balance: ${currentBalance.toFixed(2)} ETB.`
-        });
-    }
- 
-    // 3. Anti-Stacking Check: Ensure they aren't running multiple games at once
-    // to bypass the balance check.
-    const otherActiveGames = Array.from(activeGames.values()).filter(g => 
-        g.userId === req.user.userId && 
-        g.gameId !== gameId && 
-        g.status === 'in_progress'
-    );
-    if (otherActiveGames.length > 0) {
-        return res.status(403).json({ message: "Security Block: Finish your active game before starting a new one." });
-    }
-    
- 
-    //  if (currentBalance < totalBetCost) {
-    //      return res.status(403).json({ message: "Not enough money for these tickets." });
-    //  }
+        const cartelaDeck = await getSelectedCartelaDeckId();
+        const players = [];
+        for (const slipId of uniqueTicketIds) {
+            const card = generateBingoCard(slipId, cartelaDeck);
+            if (card === null) return res.status(400).json({ message: `Card data not found for slip ID ${slipId}.` });
+            players.push({ id: `P${slipId}`, slipId, bingoCard: card, cartelaDeck, status: 'Active' });
+        }
 
-    // ... (The rest of your function is correct)
-    const playersAdded = [];
-    for (const slipId of ticketIds) {
-        const stringSlipId = String(slipId);
-        // if (gameState.players.some(p => p.slipId === stringSlipId)) continue;
-        const card = generateBingoCard(stringSlipId, gameState.cartelaDeck);
-        if (card === null) return res.status(400).json({ message: `Card data not found for slip ID ${stringSlipId}.` });
-        playersAdded.push({
-            id: `P${stringSlipId}`,
-            slipId: stringSlipId,
-            bingoCard: card,
-            cartelaDeck: gameState.cartelaDeck,
-            status: 'Active'
-        });
-    }
-    // gameState.players.push(...playersAdded);
-    gameState.players = playersAdded; 
-    activeGames.set(gameId, gameState);
-    try {
-             const betTransactions = playersAdded.map(p => ({
-                 userId: req.user.userId,
-                 username: req.user.username,
-                 gameId: gameState.gameId,
-                 slipId: p.slipId,
-                 type: 'bet',
-                 amount: gameState.betAmount,
-                 gameType: gameState.winningPattern,
-                 cardPrice: gameState.betAmount,
-                 noOfCards: 1,
-                 timestamp: getVirtualDate()
-             }));
-             if (betTransactions.length > 0) {
-                 await Transaction.insert(betTransactions);
-                 if (commissionQuote.commissionAmount > 0) {
-                     await Transaction.insert({
-                         userId: req.user.userId,
-                         username: req.user.username,
-                         gameId: gameState.gameId,
-                         type: 'commission_charge',
-                         amount: commissionQuote.commissionAmount,
-                         timestamp: getVirtualDate(),
-                         notes: `Commission Charge: Game ${gameState.gameId}`
-                     });
-                 }
-                 await checkBalanceAndSetStatus(req.user.userId);
-             }
-         } catch (dbError) {
-             console.error('Error logging bet transactions upon activation:', dbError);
-         }
-         res.status(200).json({ 
-             message: 'Tickets activated!', 
-             players: gameState.players,
-             cartelaDeck: gameState.cartelaDeck,
-             commissionPercentage: commissionQuote.percentage,
-             commissionCharged: commissionQuote.commissionAmount,
-             totalTicketValue: commissionQuote.totalPot,
-             gameId 
-         });
+        const commissionQuote = await getCommissionQuote(user, players.length, requestedBet, gameState.houseEdge);
+        const currentBalance = await getCurrentUserBalance(user._id);
+        if (currentBalance < commissionQuote.commissionAmount) {
+            return res.status(403).json({
+                message: `This game requires ${commissionQuote.commissionAmount.toFixed(2)} ETB commission (${commissionQuote.percentage}%). Your balance is ${currentBalance.toFixed(2)} ETB.`,
+            });
+        }
+
+        const activationId = `ACT_${gameId}_${crypto.randomBytes(6).toString('hex')}`;
+        const timestamp = getVirtualDate();
+        const ledgerEntries = players.map((player) => ({
+            activationId,
+            userId: req.user.userId,
+            username: req.user.username,
+            gameId,
+            slipId: player.slipId,
+            type: 'bet',
+            amount: requestedBet,
+            gameType: gameState.winningPattern,
+            cardPrice: requestedBet,
+            noOfCards: 1,
+            timestamp,
+        }));
+        if (commissionQuote.commissionAmount > 0) {
+            ledgerEntries.push({
+                activationId,
+                userId: req.user.userId,
+                username: req.user.username,
+                gameId,
+                type: 'commission_charge',
+                amount: commissionQuote.commissionAmount,
+                timestamp,
+                notes: `Commission Charge: Game ${gameId}`,
+            });
+        }
+
+        try {
+            await Transaction.insert(ledgerEntries);
+            const nextGameState = {
+                ...gameState,
+                betAmount: requestedBet,
+                cartelaDeck,
+                players,
+                activationId,
+                commissionPercentage: commissionQuote.percentage,
+                commissionAmount: commissionQuote.commissionAmount,
+                totalTicketValue: commissionQuote.totalPot,
+                playerCountAtActivation: players.length,
+            };
+            try {
+                await persistGameState(nextGameState);
+                activeGames.set(gameId, nextGameState);
+            } catch (persistError) {
+                await Transaction.remove({ activationId }, { multi: true });
+                throw persistError;
+            }
+            await checkBalanceAndSetStatus(req.user.userId);
+            return res.status(200).json({
+                message: 'Tickets activated!',
+                players,
+                cartelaDeck,
+                commissionPercentage: commissionQuote.percentage,
+                commissionCharged: commissionQuote.commissionAmount,
+                totalTicketValue: commissionQuote.totalPot,
+                gameId,
+            });
+        } catch (error) {
+            console.error('Ticket activation failed:', error);
+            return res.status(500).json({ message: 'Ticket activation failed; no charge was applied.' });
+        }
+    });
 });
 
 
@@ -3221,118 +3308,83 @@ app.post('/api/bingo-card/activate-tickets/:gameId', authenticateToken, async (r
 // });
 
 app.post('/api/bingo-game/:gameId/start-game', authenticateToken, async (req, res) => {
-     const { gameId } = req.params;
-     const gameState = activeGames.get(gameId);
-     if (!gameState) { 
-         return res.status(404).json({ message: 'Game not found in active memory.' }); 
-     }
-     if (gameState.players.length === 0) {
-         return res.status(400).json({ message: 'Cannot start a game without any players.' });
-     }
-     if (gameState.status !== 'waiting_for_players') {
-         return res.status(400).json({ message: 'Game has already started.' });
-     }
- 
-    //  shuffleArray(gameState.uncalledNumbers);
-    const numberQueue = generateBalancedNumberQueue();
-   gameState.uncalledNumbers = [...numberQueue];
+    const { gameId } = req.params;
+    await withGameLock(gameId, async () => {
+        const gameState = getOwnedGame(req, res);
+        if (!gameState) return;
+        if (gameState.players.filter((player) => player.status === 'Active').length === 0) {
+            return res.status(400).json({ message: 'Cannot start a game without active tickets.' });
+        }
+        if (['in_progress', 'claims_only'].includes(gameState.status)) {
+            return res.status(200).json({
+                message: 'Game was already started.',
+                numberQueue: new Array(gameState.uncalledNumbers.length).fill(null),
+                remainingCount: gameState.uncalledNumbers.length,
+                gameStatus: gameState.status,
+                alreadyStarted: true,
+            });
+        }
+        if (gameState.status !== 'waiting_for_players') {
+            return res.status(409).json({ message: 'Game cannot be started from its current state.' });
+        }
 
-     // Change status to 'in_progress'
-     gameState.status = 'in_progress';
-
-     
- 
-     // The shuffled `uncalledNumbers` array IS the queue we need to send.
-    //  const numberQueue = gameState.uncalledNumbers; // The numbers are already shuffled from game generation.
- 
-     activeGames.set(gameId, gameState);
- 
-     console.log(`Game ${gameId} started. Sending number queue to client.`);
-     res.status(200).json({
-         message: 'Game started successfully.',
-         numberQueue: numberQueue, // Send the entire shuffled list
-         gameStatus: gameState.status
-     });
+        gameState.status = 'in_progress';
+        gameState.startedAt = getVirtualDate();
+        await persistGameState(gameState);
+        activeGames.set(gameId, gameState);
+        console.log(`Game ${gameId} started.`);
+        return res.status(200).json({
+            message: 'Game started successfully.',
+            // Do not disclose future calls. Null placeholders retain compatibility
+            // with older UI builds while the caller uses the endpoint below.
+            numberQueue: new Array(gameState.uncalledNumbers.length).fill(null),
+            remainingCount: gameState.uncalledNumbers.length,
+            gameStatus: gameState.status,
+        });
+    });
  });
 
 // CallNextNumber (existing, not in your provided list)
 app.post('/api/bingo-game/:gameId/call-number', authenticateToken, async (req, res) => {
     const { gameId } = req.params;
-    const gameState = activeGames.get(gameId);
-    if (!gameState) { return res.status(404).json({ message: 'Game not found in active memory.' }); }
-    if (gameState.status === 'waiting_for_players') {
-        // if (gameState.players.length === 0) { return res.status(400).json({ message: 'Cannot start calling numbers without any players.' }); }
-        // gameState.status = 'in_progress';
-        // if (gameState.uncalledNumbers.length === 0 && gameState.drawnNumbers.length === 0) {
-        //     gameState.uncalledNumbers = Array.from({ length: 75 }, (_, i) => i + 1).sort(() => Math.random() - 0.5);
-        // }
-        if (gameState.players.length === 0) { return res.status(400).json({ message: 'Cannot start calling numbers without any players.' }); } // Keep this check
-       if (gameState.status !== 'in_progress') { // Defensive: only transition if not already in progress
-            gameState.status = 'in_progress';
-         }
-         
-    }
-    if (gameState.status !== 'in_progress') { return res.status(400).json({ message: `Game is not in progress. Current status: ${gameState.status}.` }); }
-    if (gameState.uncalledNumbers.length === 0) {
-        gameState.status = 'ended'; activeGames.set(gameId, gameState);
-        return res.status(200).json({ message: 'All numbers called! Game ended.', lastCalledNumber: null, drawnNumbers: gameState.drawnNumbers, gameStatus: gameState.status, uncalledNumbersCount: 0 });
-    }
-   // const nextNumber = gameState.uncalledNumbers.shift();  gameState.drawnNumbers.push(nextNumber);
-    
+    await withGameLock(gameId, async () => {
+        const gameState = getOwnedGame(req, res);
+        if (!gameState) return;
+        if (!['in_progress', 'claims_only'].includes(gameState.status)) {
+            return res.status(400).json({ message: `Game is not in progress. Current status: ${gameState.status}.` });
+        }
+        if (gameState.uncalledNumbers.length === 0) {
+            gameState.status = 'claims_only';
+            await persistGameState(gameState);
+            return res.status(200).json({
+                message: 'All numbers called.', lastCalledNumber: null,
+                drawnNumbers: gameState.drawnNumbers, gameStatus: gameState.status, uncalledNumbersCount: 0,
+            });
+        }
 
-        // FIX: Get a truly random number from the uncalled list and remove it
-     const randomIndex = Math.floor(Math.random() * gameState.uncalledNumbers.length);
-     const nextNumber = gameState.uncalledNumbers.splice(randomIndex, 1)[0]; // Remove 1 element at randomIndex and get the removed element
- 
-     gameState.drawnNumbers.push(nextNumber);
-
-    gameState.lastCalledNumber = { number: nextNumber, letter: getBingoLetter(nextNumber) };
-    activeGames.set(gameId, gameState);
-    console.log(`Called: ${gameState.lastCalledNumber.letter}${gameState.lastCalledNumber.number} for game ${gameId}`);
-    res.status(200).json({ lastCalledNumber: gameState.lastCalledNumber, drawnNumbers: gameState.drawnNumbers, gameStatus: gameState.status, uncalledNumbersCount: gameState.uncalledNumbers.length });
+        const nextNumber = gameState.uncalledNumbers.shift();
+        gameState.drawnNumbers.push(nextNumber);
+        gameState.lastCalledNumber = { number: nextNumber, letter: getBingoLetter(nextNumber) };
+        await persistGameState(gameState);
+        activeGames.set(gameId, gameState);
+        return res.status(200).json({
+            lastCalledNumber: gameState.lastCalledNumber,
+            drawnNumbers: gameState.drawnNumbers,
+            gameStatus: gameState.status,
+            uncalledNumbersCount: gameState.uncalledNumbers.length,
+        });
+    });
 });
 
 // MJ: PATCH /api/bingo-game/:gameId/finish
 app.patch('/api/bingo-game/:gameId/finish', authenticateToken, async (req, res) => {
     const { gameId } = req.params;
-    const gameState = activeGames.get(gameId);
-    if (!gameState) { return res.status(404).json({ message: 'Game not found in active memory.' }); }
-
-     
-    // const existingCharge = await Transaction.findOne({ gameId: gameId, type: 'commission_charge' });
-    // if (existingCharge) {
-    //     return res.status(200).json({ message: "Already charged." });
-    // }
-
-    // const winTransaction = await Transaction.findOne({ gameId: gameId, type: 'win' });
-    
-    // if (winTransaction) {
-    //     const totalPot = gameState.players.length * gameState.betAmount;
-    //     const houseProfit = totalPot - winTransaction.amount;
- 
-    //     if (houseProfit >= 0) {
-    //         await Transaction.insert({
-    //             userId: req.user.userId,
-    //             username: req.user.username,
-    //             gameId: gameId,
-    //             type: 'commission_charge',
-    //             amount: houseProfit,
-    //             timestamp: getVirtualDate(),
-    //             notes: `Usage Charge: Game ${gameId} (${gameState.players.length} players)`
-    //         });
-    //    }
-    // }
-
-     
-
-    gameState.status = 'ended';
-    activeGames.delete(gameId); // Remove the game session from memory, effectively "deleting" in-memory player data.
-    // Player bet transactions are persisted in the local NeDB database and are NOT deleted.
-
-   
-
-    console.log(`Game ${gameId} ended successfully. All associated in-memory player data is now cleared.`);
-    res.status(200).json({ message: `Game ${gameId} has been ended.`, gameId, gameStatus: 'ended' });
+    await withGameLock(gameId, async () => {
+        const gameState = getOwnedGame(req, res);
+        if (!gameState) return;
+        await retireGameState(gameState);
+        return res.status(200).json({ message: `Game ${gameId} has ended.`, gameId, gameStatus: 'ended' });
+    });
 });
 
 // MAe: PATCH /api/bingo-game/:gameId/disqualify-bet
@@ -3341,62 +3393,94 @@ app.patch('/api/bingo-game/:gameId/finish', authenticateToken, async (req, res) 
 app.patch('/api/bingo-game/:gameId/disqualify-bet', authenticateToken, async (req, res) => {
     const { gameId } = req.params; 
     const slipId = req.body.card_id || req.body.slipId;
-    const gameState = activeGames.get(gameId);
-    if (!gameState) { return res.status(404).json({ message: 'Game not found in active memory.' }); }
+    await withGameLock(gameId, async () => {
+        const gameState = getOwnedGame(req, res);
+        if (!gameState) return;
+        const player = gameState.players.find((item) => String(item.slipId) === String(slipId));
+        if (!player) return res.status(404).json({ message: `Ticket #${slipId} was not found.` });
+        if (player.status === 'Disqualified') {
+            return res.status(200).json({ message: `Ticket #${slipId} is already blocked.`, players: gameState.players });
+        }
 
-    const playerIndex = gameState.players.findIndex(p => String(p.slipId) === String(slipId));
-    if (playerIndex === -1) { return res.status(404).json({ message: `Player with slip ID ${slipId} not found in game ${gameId}.` }); }
-
-    gameState.players.splice(playerIndex, 1);
-
-    try {
-        await Transaction.insert({
-            userId: req.user.userId,
-            username: req.user.username,
-            gameId: gameState.gameId,
-            slipId: String(slipId),
-            type: 'deactivation_charge',
-            amount: gameState.betAmount,
-            timestamp: getVirtualDate(),
-        });
-        await checkBalanceAndSetStatus(req.user.userId);
-    } catch (dbError) { 
-        console.error('Error saving disqualification transaction to DB:', dbError); 
-    }
-
-    res.status(200).json({ message: `Ticket #${slipId} blocked and removed from game.`, players: gameState.players });
+        // A disqualified sold ticket remains in the game pot and commission
+        // basis, but it can no longer submit a winner claim.
+        player.status = 'Disqualified';
+        player.disqualifiedAt = getVirtualDate();
+        await persistGameState(gameState);
+        activeGames.set(gameId, gameState);
+        return res.status(200).json({ message: `Ticket #${slipId} blocked.`, players: gameState.players });
+    });
 });
 
 // $Ae: PATCH /api/bingo-card/:gameId/unassign/:slipId
 // --- CORRECTED ENDPOINT: Unassign Card ---
 app.patch('/api/bingo-card/:gameId/unassign/:slipId', authenticateToken, async (req, res) => {
     const { gameId, slipId } = req.params;
-    const gameState = activeGames.get(gameId);
-    if (!gameState) { return res.status(404).json({ message: 'Game not found.' }); }
-    if (gameState.status === 'in_progress') { return res.status(400).json({ message: 'Cannot unassign card from a game in progress.' }); }
-    
-    const playerIndex = gameState.players.findIndex(p => p.slipId === slipId);
-    if (playerIndex === -1) { return res.status(404).json({ message: `Player ${slipId} not found.` }); }
+    await withGameLock(gameId, async () => {
+        const gameState = getOwnedGame(req, res);
+        if (!gameState) return;
+        if (gameState.status !== 'waiting_for_players') {
+            return res.status(400).json({ message: 'Tickets cannot be unassigned after the game starts.' });
+        }
+        const playerIndex = gameState.players.findIndex((player) => player.slipId === slipId);
+        if (playerIndex === -1) return res.status(404).json({ message: `Ticket ${slipId} was not found.` });
 
-    gameState.players.splice(playerIndex, 1);
-    activeGames.set(gameId, gameState);
+        const user = await User.findOne({ _id: req.user.userId });
+        const remainingPlayers = gameState.players.filter((_, index) => index !== playerIndex);
+        const nextQuote = await getCommissionQuote(user, remainingPlayers.length, gameState.betAmount, gameState.houseEdge);
+        const commissionDelta = Number((Number(gameState.commissionAmount || 0) - nextQuote.commissionAmount).toFixed(2));
+        const adjustmentId = `ADJ_${gameId}_${crypto.randomBytes(6).toString('hex')}`;
+        const timestamp = getVirtualDate();
+        const ledgerEntries = [{
+            adjustmentId, userId: req.user.userId, username: req.user.username,
+            gameId, slipId, type: 'bet_cancellation', amount: gameState.betAmount,
+            timestamp, notes: `Ticket ${slipId} unassigned before game start`,
+        }];
+        if (commissionDelta > 0) {
+            ledgerEntries.push({
+                adjustmentId, userId: req.user.userId, username: req.user.username,
+                gameId, type: 'commission_refund', amount: commissionDelta, timestamp,
+                notes: `Commission adjustment after ticket ${slipId} was unassigned`,
+            });
+        } else if (commissionDelta < 0) {
+            const additionalCharge = Math.abs(commissionDelta);
+            if (await getCurrentUserBalance(req.user.userId) < additionalCharge) {
+                return res.status(403).json({ message: 'The commission tier change requires more wallet credit.' });
+            }
+            ledgerEntries.push({
+                adjustmentId, userId: req.user.userId, username: req.user.username,
+                gameId, type: 'commission_charge', amount: additionalCharge, timestamp,
+                notes: `Commission adjustment after ticket ${slipId} was unassigned`,
+            });
+        }
 
-    try {
-        await Transaction.insert({
-            userId: req.user.userId,
-            username: req.user.username,
-            gameId: gameState.gameId,
-            slipId: slipId,
-            type: 'cancellation',
-            amount: gameState.betAmount,
-            timestamp: getVirtualDate()
-        });
-        await checkBalanceAndSetStatus(req.user.userId);
-    } catch (dbError) {
-        console.error('Error saving cancellation transaction:', dbError);
-    }
-
-    res.status(200).json({ message: `Player ${slipId} unassigned.`, players: gameState.players, gameId: gameState.gameId });
+        const nextGameState = {
+            ...gameState,
+            players: remainingPlayers,
+            commissionPercentage: nextQuote.percentage,
+            commissionAmount: nextQuote.commissionAmount,
+            totalTicketValue: nextQuote.totalPot,
+            playerCountAtActivation: remainingPlayers.length,
+        };
+        try {
+            await Transaction.insert(ledgerEntries);
+            try {
+                await persistGameState(nextGameState);
+            } catch (persistError) {
+                await Transaction.remove({ adjustmentId }, { multi: true });
+                throw persistError;
+            }
+            activeGames.set(gameId, nextGameState);
+            await checkBalanceAndSetStatus(req.user.userId);
+            return res.status(200).json({
+                message: `Ticket ${slipId} unassigned.`, players: remainingPlayers,
+                commissionCharged: nextQuote.commissionAmount, gameId,
+            });
+        } catch (error) {
+            console.error('Ticket unassignment failed:', error);
+            return res.status(500).json({ message: 'Ticket was not unassigned and no adjustment was applied.' });
+        }
+    });
 });
 
 // jAe: POST /api/bingo-game/:gameId/verify-bet (Check Claim)
@@ -3411,117 +3495,142 @@ app.patch('/api/bingo-card/:gameId/unassign/:slipId', authenticateToken, async (
 
 app.post('/api/bingo-game/:gameId/verify-bet', authenticateToken, async (req, res) => {
     const { gameId } = req.params;
-    const { card_id: slipId, drawnNumbers } = req.body;
+    const { card_id: slipId } = req.body;
     const { userId, username } = req.user;
-
-    if (!drawnNumbers || !Array.isArray(drawnNumbers)) {
-        return res.status(400).json({ message: 'Drawn numbers must be provided.' });
-    }
-
-    // OFFLINE-ONLY NeDB winner verification
-    // --- OFFLINE (NeDB) LOGIC ---
-    // No sessions or transactions needed for NeDB
-    try {
-        const gameState = activeGames.get(gameId);
-        if (!gameState) return res.status(404).json({ message: 'Game not found.' });
-        if (gameState.status !== 'in_progress' && gameState.status !== 'claims_only') {
-            return res.status(400).json({ message: 'Game not in a valid state for claims.' });
-        }
-
-        const player = gameState.players.find(p => p.slipId === String(slipId));
-        if (!player) return res.status(200).json({ isValid: false, message: `Ticket #${slipId} not in this game.` });
-
-        const isWinner = checkPattern(createMarkedGrid(parseBingoCardString(player.bingoCard), drawnNumbers), gameState.winningPattern, gameState.customPatternGrid);
-         let bonusResult = calculateBonus(gameState, player.bingoCard, drawnNumbers);
-        
-        // Check if it's a "Pass" (Was it a winner before the last ball?)
-        if (drawnNumbers.length > 0) {
-            const wasAlreadyWinner = checkPattern(createMarkedGrid(parseBingoCardString(player.bingoCard), drawnNumbers.slice(0, -1)), gameState.winningPattern, gameState.customPatternGrid);
-            if (wasAlreadyWinner) {
-                bonusResult = { amount: 0, type: 'None (Late Claim)' };
+    await withGameLock(gameId, async () => {
+        try {
+            const gameState = getOwnedGame(req, res);
+            if (!gameState) return;
+            if (!['in_progress', 'claims_only'].includes(gameState.status)) {
+                return res.status(400).json({ message: 'Game is not accepting claims.' });
             }
-        }
-        if (!isWinner) {
-          //  return res.status(200).json({ isValid: false, message: `Claim for Ticket #${slipId} is not valid yet.` });
-          if (bonusResult.type.includes("Zero Hit")) {
-            gameState.claimedBonuses.push('Zero Hit Bonus');
-                activeGames.set(gameId, gameState);
-                const alreadyLogged = await Bonus.findOne({ gameId, slipId: String(slipId) });
-                if (!alreadyLogged) {
-                    await Bonus.insert({ userId, gameId, slipId: String(slipId), amount: bonusResult.amount, type: bonusResult.type, status: 'unclaimed', timestamp: getVirtualDate() });
+
+            const player = gameState.players.find((item) => item.slipId === String(slipId));
+            if (!player || player.status === 'Disqualified') {
+                return res.status(200).json({ isValid: false, message: `Ticket #${slipId} is not eligible in this game.` });
+            }
+
+            // The request body is intentionally ignored. Only calls recorded by
+            // the server can mark a card or determine bonus timing.
+            const drawnNumbers = [...gameState.drawnNumbers];
+            const cardMatrix = parseBingoCardString(player.bingoCard);
+            const winningLines = checkWinningPattern(
+                createMarkedGrid(cardMatrix, drawnNumbers), gameState.winningPattern, gameState.customPatternGrid);
+            let bonusResult = calculateBonus(gameState, player.bingoCard, drawnNumbers);
+
+            const previousWinningLines = drawnNumbers.length > 0
+                ? checkWinningPattern(createMarkedGrid(cardMatrix, drawnNumbers.slice(0, -1)), gameState.winningPattern, gameState.customPatternGrid)
+                : false;
+            if (previousWinningLines) {
+                return res.status(200).json({
+                    isValid: false, lateClaim: true,
+                    message: `Ticket #${slipId} completed the pattern before the latest call.`,
+                });
+            }
+
+            if (!winningLines) {
+                if (bonusResult.type.includes('Zero Hit')) {
+                    const bonusKey = `${gameId}:${slipId}:Zero Hit Bonus`;
+                    const existingBonus = await Bonus.findOne({ bonusKey });
+                    if (!existingBonus) {
+                        const insertedBonus = await Bonus.insert({
+                            bonusKey, userId, gameId, slipId: String(slipId), amount: bonusResult.amount,
+                            type: bonusResult.type, status: 'unclaimed', timestamp: getVirtualDate(),
+                        });
+                        const nextState = {
+                            ...gameState,
+                            claimedBonuses: [...new Set([...gameState.claimedBonuses, 'Zero Hit Bonus'])],
+                        };
+                        try {
+                            await persistGameState(nextState);
+                            activeGames.set(gameId, nextState);
+                        } catch (persistError) {
+                            await Bonus.remove({ _id: insertedBonus._id });
+                            throw persistError;
+                        }
+                    }
+                    return res.status(200).json({
+                        isValid: false, isBonusWinner: true, bonusAmount: bonusResult.amount,
+                        bonusType: bonusResult.type, winningLines: [], message: 'Zero Hit Bonus!',
+                    });
                 }
-                return res.status(200).json({ isValid: false, isBonusWinner: true, bonusAmount: bonusResult.amount, bonusType: bonusResult.type, winningLines: [], message: "Zero Hit Bonus!" });
+                return res.status(200).json({ isValid: false, message: `Ticket #${slipId} is not a winner yet.` });
             }
-            return res.status(200).json({ isValid: false, message: `Claim for Ticket #${slipId} is not valid yet.` });
 
-        }
-
-       
-
-        if (bonusResult.amount > 0) {
-            const individualTypes = bonusResult.type.split(' + ');
-            gameState.claimedBonuses.push(...individualTypes);
-            const alreadyLoggedBonus = await Bonus.findOne({ gameId, slipId: String(slipId) });
-            if (!alreadyLoggedBonus) {
-                await Bonus.insert({ userId, gameId, slipId: String(slipId), amount: bonusResult.amount, type: bonusResult.type, status: 'unclaimed', timestamp: new Date() });
+            const existingWin = await Transaction.findOne({ winnerKey: gameId });
+            if (existingWin) {
+                return res.status(200).json({
+                    isValid: true, alreadyClaimed: true,
+                    message: `Game winner was already recorded for ticket #${existingWin.slipId}.`,
+                    winningAmount: existingWin.amount, bonusAmount: 0, bonusType: 'None', winningLines,
+                });
             }
+
+            const totalPot = Number(gameState.totalTicketValue);
+            const commissionAmount = Number(gameState.commissionAmount);
+            if (!Number.isFinite(totalPot) || !Number.isFinite(commissionAmount)) {
+                return res.status(409).json({ message: 'Game financial snapshot is incomplete. End this game and start a new one.' });
+            }
+            const winningAmount = calculateFrozenPrize(totalPot, commissionAmount);
+            if (winningAmount === null) {
+                return res.status(409).json({ message: 'Game financial snapshot is invalid.' });
+            }
+            const winTransaction = await Transaction.insert({
+                winnerKey: gameId, userId, username, gameId, slipId: player.slipId,
+                type: 'win', amount: winningAmount, timestamp: getVirtualDate(),
+                callsAtWin: drawnNumbers.length, notes: 'Phase 2 Win',
+            });
+
+            let insertedBonus = null;
+            if (bonusResult.amount > 0) {
+                const bonusKey = `${gameId}:${slipId}:${bonusResult.type}`;
+                const existingBonus = await Bonus.findOne({ bonusKey });
+                if (!existingBonus) {
+                    insertedBonus = await Bonus.insert({
+                        bonusKey, userId, gameId, slipId: String(slipId), amount: bonusResult.amount,
+                        type: bonusResult.type, status: 'unclaimed', timestamp: getVirtualDate(),
+                    });
+                }
+            }
+
+            const nextPlayers = gameState.players.map((item) =>
+                item.slipId === player.slipId ? { ...item, status: 'Claimed' } : item);
+            const claimedTypes = bonusResult.amount > 0 ? bonusResult.type.split(' + ') : [];
+            const nextState = {
+                ...gameState,
+                players: nextPlayers,
+                status: 'claims_only',
+                winnerClaimed: true,
+                winnerSlipId: player.slipId,
+                winnerAmount: winningAmount,
+                claimedBonuses: [...new Set([...gameState.claimedBonuses, ...claimedTypes])],
+            };
+            try {
+                await persistGameState(nextState);
+            } catch (persistError) {
+                await Transaction.remove({ _id: winTransaction._id });
+                if (insertedBonus) await Bonus.remove({ _id: insertedBonus._id });
+                throw persistError;
+            }
+            activeGames.set(gameId, nextState);
+            return res.status(200).json({
+                isValid: true, message: `Winner! Amount: ${winningAmount.toFixed(2)} ETB.`,
+                winningAmount, bonusAmount: bonusResult.amount,
+                bonusType: bonusResult.type, winningLines,
+            });
+        } catch (error) {
+            if (error && error.errorType === 'uniqueViolated') {
+                const existingWin = await Transaction.findOne({ winnerKey: gameId });
+                return res.status(200).json({
+                    isValid: true, alreadyClaimed: true,
+                    message: 'The game winner was already recorded.',
+                    winningAmount: existingWin?.amount || 0,
+                });
+            }
+            console.error('Winner verification failed:', error);
+            return res.status(500).json({ message: 'Winner verification could not be completed.' });
         }
-
-         const alreadyClaimedInGame = await Transaction.findOne({ gameId: gameState.gameId, type: 'win' });
-        if (alreadyClaimedInGame) {
-            return res.status(200).json({ isValid: true, message: `Ticket #${slipId} is a valid winner!`, winningAmount: 0, bonusAmount: bonusResult.amount, bonusType: bonusResult.type, winningLines: isWinner });
-        }
-
-        const user = await User.findOne({ _id: userId });
-        let houseEdgePercentage = Number(gameState.commissionPercentage);
-        if (!Number.isFinite(houseEdgePercentage)) {
-            const commissionQuote = await getCommissionQuote(
-                user,
-                gameState.players.length,
-                gameState.betAmount,
-                gameState.houseEdge
-            );
-            houseEdgePercentage = commissionQuote.percentage;
-        }
-
-        const totalPot = gameState.players.length * gameState.betAmount;
-        const winningAmount = parseFloat((totalPot * (1 - (houseEdgePercentage / 100))).toFixed(2));
-
-        // const existingBet = await Transaction.count({ gameId: gameId, type: 'bet' });
-        // if (existingBet === 0) {
-        //     const betTransactions = gameState.players.map(p => ({ userId, username, gameId, slipId: p.slipId, type: 'bet', amount: gameState.betAmount, timestamp: getVirtualDate() }));
-        //     await Transaction.insert(betTransactions);
-        // }
-
-        // await Transaction.insert({ userId, username, gameId, slipId: player.slipId, type: 'win', amount: winningAmount, timestamp: new Date() });
-        await Transaction.insert({ userId, 
-            username, 
-            gameId, 
-            slipId: player.slipId, 
-            type: 'win', 
-            amount: winningAmount, 
-            timestamp: getVirtualDate(), 
-            callsAtWin: drawnNumbers.length,
-        notes: "Phase 2 Win"
-     });
-
-         const houseProfit = totalPot - winningAmount;
-         const existingCommission = await Transaction.findOne({ gameId: gameState.gameId, type: 'commission_charge' });
-          if (!existingCommission && houseProfit > 0) {
-              await Transaction.insert({ userId, username, gameId, type: 'commission_charge', amount: houseProfit, timestamp: getVirtualDate(), notes: `Usage Charge: Game ${gameId}` });
-          }
-
-        player.status = 'Claimed';
-        activeGames.set(gameId, gameState);
-        await checkBalanceAndSetStatus(userId);
-
-        // return res.status(200).json({ isValid: true, message: `Winner! Amount: ${winningAmount.toFixed(2)} ETB.`, winningAmount, winningLines: isWinner });
-        
-        return res.status(200).json({ isValid: true, message: `Winner! Amount: ${winningAmount.toFixed(2)} ETB.`, winningAmount, bonusAmount: bonusResult.amount, bonusType: bonusResult.type, winningLines: isWinner });
-    } catch (error) {
-        console.error('SERVER ERROR during OFFLINE verify-bet:', error);
-        return res.status(500).json({ message: 'Internal server error during claim verification.' });
-    }
+    });
 });
 
 // Legacy online winner-verification implementation removed in offline-only rebuild.
@@ -3532,35 +3641,22 @@ app.post('/api/bingo-game/:gameId/verify-bet', authenticateToken, async (req, re
 
 app.patch('/api/bingo-game/:gameId/pattern', authenticateToken, async (req, res) => {
     const { gameId } = req.params;
-    const { pattern } = req.body;
+    const { pattern, customPatternDefinition } = req.body;
 
-    if (!pattern) {
-        return res.status(400).json({ message: 'Winning pattern not provided.' });
+    if (!SUPPORTED_PATTERNS.has(pattern) || (pattern === 'custom' && !validateCustomPattern(customPatternDefinition))) {
+        return res.status(400).json({ message: 'Invalid winning pattern.' });
     }
-
-    const game = activeGames.get(gameId);
-    if (game) {
-        game.winningPattern = pattern; // Update in-memory game state
-        return res.status(200).json({ message: 'Game winning pattern updated.', gameId: game.gameId, winningPattern: game.winningPattern });
-    } else {
-        // If no active game, update the default cashier config.
-        // This makes the pattern change persistent for future games.
-        try {
-            await CashierConfig.update(
-                { game_type: 'BINGO' },
-                { $set: { winningPattern: pattern } },
-                { upsert: true }
-            );
-            const updatedConfig = await CashierConfig.findOne({ game_type: 'BINGO' });
-            if (updatedConfig) {
-                 return res.status(200).json({ message: 'Default winning pattern updated as no game is active.', winningPattern: updatedConfig.winningPattern });
-            }
-            return res.status(404).json({ message: 'No active game found and default config not updatable.' });
-        } catch (error) {
-            console.error('Error updating default pattern:', error);
-            res.status(500).json({ message: 'Failed to update default winning pattern.' });
+    await withGameLock(gameId, async () => {
+        const game = getOwnedGame(req, res);
+        if (!game) return;
+        if (game.status !== 'waiting_for_players' || game.players.length > 0) {
+            return res.status(409).json({ message: 'The winning pattern is locked after ticket activation.' });
         }
-    }
+        game.winningPattern = pattern;
+        game.customPatternGrid = pattern === 'custom' ? customPatternDefinition : null;
+        await persistGameState(game);
+        return res.status(200).json({ message: 'Game winning pattern updated.', gameId, winningPattern: pattern });
+    });
 });
 
 // NAe: GET /api/users/profile
@@ -3622,105 +3718,66 @@ app.get('/api/cashiers/summary', authenticateToken, async (req, res) => {
     const { username, userId } = req.user;
 
     try {
+        const range = parseReportRange(req.query.from, req.query.to);
+        if (!range) return res.status(400).json({ message: 'Invalid report date range.' });
+        const { fromDate, toDate } = range;
         const transactionsForPeriod = await perfProfiler.measure(
             'db.Transaction.find.cashierSummary',
-            () => Transaction.find({ userId: userId }).sort({ timestamp: -1 }),
+            () => Transaction.find({ userId, timestamp: { $gte: fromDate, $lte: toDate } }).sort({ timestamp: 1 }),
             { userId }
         );
-
-        // Reverse so the math goes from oldest to newest
-        transactionsForPeriod.reverse();
-
-        if (transactionsForPeriod.length === 0) {
-            return res.status(200).json({
-                retailUser: username,
-                fromDate: getVirtualDate(),
-                toDate: getVirtualDate(),
-                startBalance: 0,
-                deposits: 0,
-                bets: 0,
-                cancellations: 0,
-                redeemed: 0,
-                withdraws: 0,
-                endBalance: 0,
-                retailerShare: 0,
-                webDeveloperShare: 0,
-                transactionsForPeriod: [],
-                message: "No transactions found to generate summary."
-            });
-        }
-
-        const firstVisibleTx = transactionsForPeriod[0];
-        const initialBalanceForPeriod = await calculateBalanceUpToDate(userId, firstVisibleTx.timestamp);
+        const initialBalanceForPeriod = await calculateBalanceUpToDate(userId, fromDate);
 
         let totalDeposits = 0;
         let totalBets = 0;
-        let totalWins = 0; // This is the 'Redeemed' amount
+        let totalWins = 0;
         let totalCancellations = 0;
         let totalWithdrawals = 0;
         let totalUsage = 0;
+        let totalCommissionRefunds = 0;
         const uniqueGameIds = new Set();
 
         transactionsForPeriod.forEach(t => {
-            if (t.gameId) {
-                uniqueGameIds.add(t.gameId);
-            }
+            if (t.gameId) uniqueGameIds.add(t.gameId);
             switch (t.type) {
-                case 'deposit': 
-                    if (t.notes !== 'Starter Credit') totalDeposits += t.amount; 
-                    break;
-                case 'bet': 
-                    totalBets += t.amount; 
-                    break;
-                case 'win': 
-                    if (!(t.notes && t.notes.includes("Phase 2"))) {
-                        totalWins += t.amount; 
-                    }
-                    break;
-                case 'withdrawal': 
-                    totalWithdrawals += t.amount; 
-                    break;
-                case 'cancellation': 
-                    totalCancellations += t.amount; 
-                    break;
-                case 'commission_charge': 
-                    totalUsage += t.amount; 
-                    break;
-                case 'deactivation_charge':
-                    totalWithdrawals += t.amount;
-                    break;
+                case 'deposit': if (t.notes !== 'Starter Credit') totalDeposits += t.amount; break;
+                case 'bet': totalBets += t.amount; break;
+                case 'bet_cancellation':
+                case 'cancellation': totalCancellations += t.amount; break;
+                case 'win': if (!(t.notes && t.notes.includes('Phase 2'))) totalWins += t.amount; break;
+                case 'withdrawal':
+                case 'deactivation_charge': totalWithdrawals += t.amount; break;
+                case 'commission_charge': totalUsage += t.amount; break;
+                case 'commission_refund': totalCommissionRefunds += t.amount; break;
             }
         });
 
-        const actualHouseRevenue = totalUsage; 
-        const retailerShare = totalUsage;
-        const webDeveloperShare = 0; // Set to 0 for clear offline reporting
-
-         const endBalanceForPeriod = initialBalanceForPeriod + totalDeposits + totalCancellations - totalUsage - totalWithdrawals;
+        const endBalanceForPeriod = initialBalanceForPeriod + totalDeposits + totalWins +
+            totalCommissionRefunds - totalUsage - totalWithdrawals;
         const periodBonuses = await perfProfiler.measure(
             'db.Bonus.find.cashierSummary',
-            () => Bonus.find({ userId: userId }),
+            () => Bonus.find({ userId, timestamp: { $gte: fromDate, $lte: toDate } }),
             { userId }
         );
-        let wonBonus = 0;
-        periodBonuses.forEach(b => { wonBonus += b.amount; });
-         res.status(200).json({
+        const wonBonus = periodBonuses.reduce((sum, bonus) => sum + Number(bonus.amount || 0), 0);
+        return res.status(200).json({
             retailUser: username,
-            fromDate: firstVisibleTx.timestamp,
-            toDate: getVirtualDate(),
+            fromDate,
+            toDate,
             startBalance: initialBalanceForPeriod,
             deposits: totalDeposits,
             bets: totalBets,
             cancellations: totalCancellations,
+            commissionRefunds: totalCommissionRefunds,
             redeemed: totalWins,
             withdraws: totalWithdrawals,
             endBalance: endBalanceForPeriod,
-            retailerShare: parseFloat(retailerShare.toFixed(2)),
-            webDeveloperShare: parseFloat(webDeveloperShare.toFixed(2)),
+            retailerShare: Number((totalUsage - totalCommissionRefunds).toFixed(2)),
+            webDeveloperShare: 0,
             totalGames: uniqueGameIds.size,
-            wonBonus: wonBonus,
-            transactionsForPeriod: transactionsForPeriod,
-            message: "Cashier summary generated."
+            wonBonus,
+            transactionsForPeriod,
+            message: transactionsForPeriod.length > 0 ? 'Cashier summary generated.' : 'No transactions in this period.',
         });
 
     } catch (error) {
@@ -3730,84 +3787,48 @@ app.get('/api/cashiers/summary', authenticateToken, async (req, res) => {
 });
 
 app.post('/api/bingo-game/restore', authenticateToken, async (req, res) => {
-     try {
-         const { gameId, status, betAmount, houseEdge, winningPattern, players, drawnNumbers, uncalledNumbers, customPatternGrid, cartelaDeck: requestedCartelaDeck } = req.body;
-         const inferredCartelaDeck = inferCartelaDeckIdFromPlayers(players);
-         const cartelaDeck = requestedCartelaDeck
-             ? normalizeCartelaDeckId(requestedCartelaDeck)
-             : inferredCartelaDeck || await getSelectedCartelaDeckId();
-         const restoredPlayers = Array.isArray(players)
-             ? players.map((player) => ({ ...player, cartelaDeck }))
-             : [];
-         
-         const restoredState = {
-              gameId,
-             status,
-             betAmount: Number(betAmount),
-             houseEdge: Number(houseEdge),
-             winningPattern,
-             cartelaDeck,
-             players: restoredPlayers,
-             drawnNumbers,
-             lastCalledNumber: drawnNumbers.length > 0 ? { number: drawnNumbers[drawnNumbers.length - 1], letter: getBingoLetter(drawnNumbers[drawnNumbers.length - 1]) } : null,
-             uncalledNumbers,
-             startTime: new Date(),
-             customPatternGrid,
-             useTieredCommission: true,
-             claimedBonuses: [],
-         };
-         
-         activeGames.set(gameId, restoredState);
-         console.log(`Game ${gameId} successfully synced and restored in volatile memory.`);
-         res.status(200).json({ message: 'Game session restored successfully.', gameState: restoredState });
-     } catch (error) {
-         console.error('Error restoring game session:', error);
-         res.status(500).json({ message: 'Server error during game session restore.' });
-     }
+    try {
+        const gameId = String(req.body?.gameId || '');
+        if (!/^GAME_[A-Za-z0-9_-]{6,80}$/.test(gameId)) {
+            return res.status(400).json({ message: 'Invalid game ID.' });
+        }
+        const restoredState = activeGames.get(gameId) || await GameSession.findOne({
+            gameId, userId: req.user.userId,
+            status: { $in: ['waiting_for_players', 'in_progress', 'claims_only'] },
+        });
+        if (!restoredState || restoredState.userId !== req.user.userId) {
+            return res.status(404).json({ message: 'Restorable game not found.' });
+        }
+        activeGames.set(gameId, restoredState);
+        return res.status(200).json({
+            message: 'Game session restored from the server journal.',
+            gameState: publicGameState(restoredState),
+        });
+    } catch (error) {
+        console.error('Error restoring game session:', error);
+        return res.status(500).json({ message: 'Server error during game session restore.' });
+    }
  });
 
   app.get('/api/cashiers/today-profit-only', authenticateToken, async (req, res) => {
-     try {
-         const { userId } = req.user;
-          console.log(">>> [API] Using Stopper ID:", lastRecordIdAtStart);
-         const sessionStart = virtualClockData.sessionStartTime;
-
-         const transactions = await Transaction.find({ userId: userId }).sort({ "timestamp.$$date": -1 });
-
-         let isolatedDailyIncome = 0;
-
-         let sessionIncome = 0;
- 
-         console.log(">>> [DEBUG] SESSION START ID:", lastRecordIdAtStart);
-        for (const t of transactions) {
-
-            console.log(">>> [API] Total records found in DB:", transactions.length);
-            
-            console.log(`>>> [LOOP] Checking ID: ${t._id} | Type: ${t.type} | Amount: ${t.amount}`);
-            // THE STOPPER: If we reach the last record from the previous session, STOP.
-            if (lastRecordIdAtStart && t._id === lastRecordIdAtStart) {
-                console.log(">>> [API] Hit Stopper ID. Session calculation complete.");
-                break; 
-            }
-
-            // Calculate only the records created AFTER launch
-            if (t.type === 'commission_charge') sessionIncome += t.amount;
-            if (t.type === 'bet') sessionIncome += t.amount;
-            if (t.type === 'win' && !(t.notes && t.notes.includes("Phase 2"))) {
-                sessionIncome -= t.amount;
-            }
-        }
-
-        console.log(">>> [API] Calculated Session Profit:", sessionIncome);
-
-         res.status(200).json({
-             todayProfit: parseFloat(sessionIncome.toFixed(2))
-         });
- 
-     } catch (error) {
-        console.error("Internal Server Error:", error.message);
-         res.status(500).json({ todayProfit: 0.00 });
-     }
+    try {
+        const now = getVirtualDate();
+        const startOfDay = new Date(now);
+        startOfDay.setHours(0, 0, 0, 0);
+        const endOfDay = new Date(now);
+        endOfDay.setHours(23, 59, 59, 999);
+        const transactions = await Transaction.find({
+            userId: req.user.userId,
+            timestamp: { $gte: startOfDay, $lte: endOfDay },
+            type: { $in: ['commission_charge', 'commission_refund'] },
+        });
+        const todayProfit = transactions.reduce((total, transaction) =>
+            total + (transaction.type === 'commission_charge' ? transaction.amount : -transaction.amount), 0);
+        return res.status(200).json({ todayProfit: Number(todayProfit.toFixed(2)), from: startOfDay, to: endOfDay });
+    } catch (error) {
+        console.error('Today profit calculation failed:', error);
+        return res.status(500).json({ message: 'Could not calculate today profit.' });
+    }
   });
 
 app.get('/api/system/time', (req, res) => {
@@ -3842,45 +3863,34 @@ app.get('/api/system/time', (req, res) => {
 // 4. API Endpoint to Claim Bonus
 app.post('/api/bingo-game/:gameId/claim-bonus', authenticateToken, async (req, res) => {
     const { gameId } = req.params;
-    const { slipId, drawnNumbers } = req.body;
-    const { userId, username } = req.user;
+    const slipId = String(req.body?.slipId || '');
+    await withGameLock(gameId, async () => {
+        try {
+            const gameState = getOwnedGame(req, res);
+            if (!gameState) return;
+            const player = gameState.players.find((item) => item.slipId === slipId && item.status !== 'Disqualified');
+            if (!player) return res.status(404).json({ message: 'Eligible ticket not found in game.' });
+            const bonusResult = calculateBonus(gameState, player.bingoCard, gameState.drawnNumbers);
+            if (bonusResult.amount <= 0) return res.status(400).json({ message: 'No bonus is available for this ticket.' });
 
-    const gameState = activeGames.get(gameId);
-    if (!gameState) return res.status(404).json({ message: 'Game not found.' });
-
-    const player = gameState.players.find(p => p.slipId === String(slipId));
-    if (!player) return res.status(404).json({ message: 'Ticket not found in game.' });
-
-    const bonusResult = calculateBonus(gameState, player.bingoCard, drawnNumbers);
-
-    if (bonusResult.amount <= 0) {
-        return res.status(400).json({ message: 'No bonus applicable for this win.' });
-    }
-
-    try {
-        // Create a deposit transaction for the Middleman (Retailer)
-        // This adds the bonus amount back to their capital
-        await Transaction.insert({
-            userId,
-            username,
-            gameId,
-            slipId,
-            type: 'deposit',
-            amount: bonusResult.amount,
-            timestamp: getVirtualDate(),
-            notes: 'Bingo Win Bonus'
-        });
-
-        // Update Middleman's isActive status if they were at 0
-        await checkBalanceAndSetStatus(userId);
-
-        res.status(200).json({ 
-            message: `Bonus of ${bonusResult.amount} ETB added to your balance.`,
-            bonusAmount: bonusResult.amount 
-        });
-    } catch (error) {
-        res.status(500).json({ message: 'Error processing bonus.' });
-    }
+            const bonusKey = `${gameId}:${slipId}:${bonusResult.type}`;
+            let bonus = await Bonus.findOne({ bonusKey });
+            if (!bonus) {
+                bonus = await Bonus.insert({
+                    bonusKey, userId: req.user.userId, gameId, slipId,
+                    amount: bonusResult.amount, type: bonusResult.type,
+                    status: 'unclaimed', timestamp: getVirtualDate(),
+                });
+            }
+            return res.status(200).json({
+                message: bonus.status === 'claimed' ? 'Bonus was already claimed.' : 'Bonus recorded and ready to claim.',
+                bonusAmount: bonus.amount, bonusId: bonus._id, status: bonus.status,
+            });
+        } catch (error) {
+            console.error('Bonus verification failed:', error);
+            return res.status(500).json({ message: 'Error processing bonus.' });
+        }
+    });
 });
 
 // Get all bonuses for the logged-in middleman
@@ -3898,28 +3908,41 @@ app.post('/api/retail/bonuses/:id/claim', authenticateToken, async (req, res) =>
     const { userId, username } = req.user;
     const bonusId = req.params.id;
 
-    try {
-        const bonus = await Bonus.findOne({ _id: bonusId, userId, status: 'unclaimed' });
-        if (!bonus) return res.status(404).json({ message: 'Bonus not found or already claimed.' });
+    await withGameLock(`bonus:${bonusId}`, async () => {
+        try {
+            const bonus = await Bonus.findOne({ _id: bonusId, userId });
+            if (!bonus) return res.status(404).json({ message: 'Bonus not found.' });
+            const bonusCreditKey = `BONUS_${bonusId}`;
+            const existingCredit = await Transaction.findOne({ bonusCreditKey, userId });
+            if (bonus.status === 'claimed' || existingCredit) {
+                if (bonus.status !== 'claimed') {
+                    await Bonus.update({ _id: bonusId, userId }, { $set: { status: 'claimed', claimedAt: getVirtualDate() } });
+                }
+                return res.status(200).json({ message: 'Bonus was already added to the wallet.', alreadyClaimed: true });
+            }
 
-        await Bonus.update({ _id: bonusId }, { $set: { status: 'claimed' } });
-        await Transaction.insert({
-            userId,
-            username,
-            type: 'deposit',
-            amount: bonus.amount,
-            gameId: bonus.gameId,
-            slipId: bonus.slipId,
-            timestamp: getVirtualDate(),
-            notes: `Claimed ${bonus.type}`
-        });
-
-        await checkBalanceAndSetStatus(userId);
-        return res.status(200).json({ message: 'Bonus added to balance!' });
-    } catch (err) {
-        console.error('CLAIM ERROR:', err);
-        res.status(500).json({ message: 'Server error during claim' });
-    }
+            const credit = await Transaction.insert({
+                bonusCreditKey, userId, username, type: 'deposit', amount: bonus.amount,
+                gameId: bonus.gameId, slipId: bonus.slipId, timestamp: getVirtualDate(),
+                notes: `Claimed ${bonus.type}`,
+            });
+            try {
+                const updated = await Bonus.update(
+                    { _id: bonusId, userId, status: 'unclaimed' },
+                    { $set: { status: 'claimed', claimedAt: getVirtualDate() } }
+                );
+                if (updated !== 1) throw new Error('Bonus state changed during claim.');
+            } catch (updateError) {
+                await Transaction.remove({ _id: credit._id });
+                throw updateError;
+            }
+            await checkBalanceAndSetStatus(userId);
+            return res.status(200).json({ message: 'Bonus added to balance!' });
+        } catch (err) {
+            console.error('Bonus claim failed:', err);
+            return res.status(500).json({ message: 'Bonus claim could not be completed.' });
+        }
+    });
 });
 
 // --- In server.cjs, add this entire new endpoint ---
@@ -4002,48 +4025,38 @@ app.get('/api/admin/summary/:userId', authenticateToken, isAdmin, async (req, re
 });
 
 
-app.post('/api/bingo-game/:gameId/shuffle', authenticateToken, (req, res) => {
+app.post('/api/bingo-game/:gameId/shuffle', authenticateToken, async (req, res) => {
     const { gameId } = req.params;
-    const gameState = activeGames.get(gameId);
-    if (!gameState) { 
-        return res.status(404).json({ message: 'Game not found in active memory.' }); 
-    }
-    if (gameState.status !== 'waiting_for_players') {
-        return res.status(400).json({ message: 'Can only shuffle before the game starts.' });
-    }
-
-    // THIS IS THE ONLY CHANGE.
-    shuffleArray(gameState.uncalledNumbers);
-
-    activeGames.set(gameId, gameState);
-
-    console.log(`Deck for game ${gameId} has been properly shuffled.`);
-    res.status(200).json({ message: 'Deck shuffled successfully.' });
+    await withGameLock(gameId, async () => {
+        const gameState = getOwnedGame(req, res);
+        if (!gameState) return;
+        if (gameState.status !== 'waiting_for_players') {
+            return res.status(400).json({ message: 'Can only shuffle before the game starts.' });
+        }
+        gameState.uncalledNumbers = secureShuffle(gameState.uncalledNumbers);
+        await persistGameState(gameState);
+        activeGames.set(gameId, gameState);
+        return res.status(200).json({ message: 'Deck shuffled successfully.' });
+    });
 });
 // NEW ENDPOINT: Update bet amount for a game before it starts
-app.patch('/api/bingo-game/:gameId/bet-amount', authenticateToken, (req, res) => {
+app.patch('/api/bingo-game/:gameId/bet-amount', authenticateToken, async (req, res) => {
     const { gameId } = req.params;
     const { newBetAmount } = req.body;
-    
-    const gameState = activeGames.get(gameId);
-    if (!gameState) { 
-        return res.status(404).json({ message: 'Game not found in active memory.' }); 
-    }
-    
-    if (typeof newBetAmount !== 'number' || newBetAmount <= 0) {
-        return res.status(400).json({ message: 'Invalid bet amount provided.' });
-    }
-
-    // Allow changing bet amount only before players have been added and game has started
-    if (gameState.players.length > 0 || gameState.status !== 'waiting_for_players') {
-        return res.status(400).json({ message: 'Bet amount can only be changed on a new, empty game.' });
-    }
-
-    gameState.betAmount = newBetAmount;
-    activeGames.set(gameId, gameState);
-
-    console.log(`Bet amount for game ${gameId} updated to ${newBetAmount}.`);
-    res.status(200).json({ message: 'Bet amount updated successfully.', newBetAmount: gameState.betAmount });
+    await withGameLock(gameId, async () => {
+        const gameState = getOwnedGame(req, res);
+        if (!gameState) return;
+        if (!Number.isFinite(newBetAmount) || newBetAmount <= 0) {
+            return res.status(400).json({ message: 'Invalid bet amount provided.' });
+        }
+        if (gameState.players.length > 0 || gameState.status !== 'waiting_for_players') {
+            return res.status(400).json({ message: 'Bet amount can only be changed on a new, empty game.' });
+        }
+        gameState.betAmount = newBetAmount;
+        await persistGameState(gameState);
+        activeGames.set(gameId, gameState);
+        return res.status(200).json({ message: 'Bet amount updated successfully.', newBetAmount });
+    });
 });
 
 // --- END: ADD THIS SNIPPET TO YOUR server.js FILE ---
@@ -4051,12 +4064,9 @@ app.patch('/api/bingo-game/:gameId/bet-amount', authenticateToken, (req, res) =>
 
 // NEW ENDPOINT: Get details for a specific bingo card in a game
 app.get('/api/bingo-game/:gameId/card/:slipId', authenticateToken, (req, res) => {
-    const { gameId, slipId } = req.params;
-    const gameState = activeGames.get(gameId);
-
-    if (!gameState) {
-        return res.status(404).json({ message: 'Game not found in active memory.' });
-    }
+    const { slipId } = req.params;
+    const gameState = getOwnedGame(req, res);
+    if (!gameState) return;
 
     const player = gameState.players.find(p => p.slipId === String(slipId));
 
@@ -4303,11 +4313,26 @@ app.get('/api/retail/commission-system-status', authenticateToken, async (req, r
 app.put('/api/retail/commission-tiers', authenticateToken, async (req, res) => {
     try {
         const tiersToUpdate = req.body;
-        if (!Array.isArray(tiersToUpdate)) {
+        if (!Array.isArray(tiersToUpdate) || tiersToUpdate.length === 0) {
             return res.status(400).json({ message: 'Request body must be an array of tiers.' });
         }
 
-        for (const tier of tiersToUpdate) {
+        const normalizedTiers = tiersToUpdate.map((tier) => ({
+            ...tier,
+            min: Number(tier.min),
+            max: Number(tier.max),
+            percentage: Number(tier.percentage),
+        })).sort((a, b) => a.min - b.min);
+        const invalidTier = normalizedTiers.some((tier, index) =>
+            !tier._id || !Number.isInteger(tier.min) || !Number.isInteger(tier.max) ||
+            tier.min < 1 || tier.max < tier.min || !Number.isFinite(tier.percentage) ||
+            tier.percentage < 0 || tier.percentage > 100 ||
+            (index > 0 && normalizedTiers[index - 1].max >= tier.min));
+        if (invalidTier) {
+            return res.status(400).json({ message: 'Commission tiers must be non-overlapping ranges with percentages from 0 to 100.' });
+        }
+
+        for (const tier of normalizedTiers) {
             await CommissionTier.update(
                 { _id: tier._id, userId: req.user.userId },
                 { $set: {
@@ -4347,6 +4372,9 @@ const startServer = async (userDataPath) => {
         fs.mkdirSync(resolvedUserDataPath, { recursive: true });
     }
 
+    initializeRuntimeSecrets(resolvedUserDataPath);
+    loadVouchers();
+
     const targetUserDB = path.join(resolvedUserDataPath, 'users.db');
 
     if (!fs.existsSync(targetUserDB)) {
@@ -4378,8 +4406,18 @@ const startServer = async (userDataPath) => {
     UsedVoucher = createSecureDB('usedVouchers.db');
     console.log('6. Loading Bonuses...');
     Bonus = createSecureDB('bonuses.db');
+    console.log('7. Loading Game Sessions...');
+    GameSession = createSecureDB('gameSessions.db');
+    await GameSession.ensureIndex({ fieldName: 'gameId', unique: true });
+    await Transaction.ensureIndex({ fieldName: 'winnerKey', unique: true, sparse: true });
+    await Transaction.ensureIndex({ fieldName: 'bonusCreditKey', unique: true, sparse: true });
+    await Bonus.ensureIndex({ fieldName: 'bonusKey', unique: true, sparse: true });
     await initVirtualClock();
     await setupInitialData();
+    activeGames.clear();
+    const persistedGames = await GameSession.find({ status: { $in: ['waiting_for_players', 'in_progress', 'claims_only'] } });
+    for (const gameState of persistedGames) activeGames.set(gameState.gameId, gameState);
+    console.log(`[Server] Restored ${persistedGames.length} active game session(s).`);
     console.log('[Server] Virtual Clock and Initial Data Ready.');
 
     return await new Promise((resolve, reject) => {

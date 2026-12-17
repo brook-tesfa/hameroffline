@@ -9,6 +9,7 @@ node_modules/
 .DS_Store
 .env
 .env.*
+!.env.example
 *.log
 performance-backups/
 security-backups/
@@ -22,3 +23,18 @@ voucher-private.pem
 private-key.pem
 *.before-*
 release/
+
+# Local runtime state and generated credentials
+data/
+server/initial_data/
+server/vouchers.enc
+
+# Historical working copies (kept locally, never published)
+*.backup
+*.before-*
+server/server.cjs.broken-*
+server/serverAfrterIFix.cjs
+server/serverBeforifix.cjs
+server/serverlast.js
+server/server.js
+electron/main.js

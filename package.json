@@ -84,7 +84,8 @@
   },
   "scripts": {
     "start": "electron .",
-    "dist:win": "electron-builder --win nsis --x64 --publish never"
+    "dist:win": "electron-builder --win nsis --x64 --publish never",
+    "test": "node --test server/*.test.cjs"
   },
   "devDependencies": {
     "electron": "22.3.26",

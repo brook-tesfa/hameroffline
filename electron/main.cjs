@@ -36,6 +36,7 @@ if (process.env.BINGO_DISABLE_GPU === '1') {
 let mainWindow;
 let activationWindow;
 let expressServer;
+let expressServerPromise;
 
 setupLocalRoomMain({
   getMainWindow: () => mainWindow,
@@ -151,18 +152,17 @@ const createWindow = async () => {
     console.log(`[Main] PROD MODE: DB Path -> ${dbPathForServer}`);
   }
 
-  // Start the server with the correct path
+  // Start exactly one server and wait until its database and listener are ready
+  // before loading a UI that immediately makes API requests.
   if (!expressServer) {
     try {
-      // We don't await here so the window opens immediately (Visual fix)
-      startServer(dbPathForServer).then(server => {
-          expressServer = server;
-          console.log('[Main] Server started!');
-      }).catch(err => {
-          console.error('[Main] Server failed to start:', err);
-      });
+      if (!expressServerPromise) expressServerPromise = startServer(dbPathForServer);
+      expressServer = await expressServerPromise;
+      console.log('[Main] Server started!');
     } catch (error) {
-        console.error('[Main] FATAL: Could not start Express server.', error);
+      expressServerPromise = null;
+      console.error('[Main] FATAL: Could not start Express server.', error);
+      throw error;
     }
   }
 
